@@ -112,7 +112,7 @@ mysql-stream/
 ├── README.md
 ├── docker/
 │   └── docker-compose.yml
-├── go/
+├── rust/
 │   ├── cmd/
 │   │   ├── coordinator/
 │   │   └── mysql-stream/
