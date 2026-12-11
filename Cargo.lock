@@ -700,6 +700,7 @@ dependencies = [
  "clap",
  "hex",
  "mysql-stream-core",
+ "serde",
  "serde_json",
 ]
 
@@ -711,6 +712,7 @@ dependencies = [
  "blake3",
  "hex",
  "mysql",
+ "mysql_common",
  "resplix-backup-relay",
  "resplix-wal-rs",
  "serde",
