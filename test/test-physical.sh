@@ -34,6 +34,21 @@ docker cp "$source:/var/lib/mysql/." - > "$work/source.tar"
 "$bin" backup-transfer --source "$work/source.tar" --state-dir "$work/archive" --output "$work/archive.tar"
 "$bin" backup-transfer --source "$work/source.tar" --state-dir "$work/archive" --output "$work/archive.tar"
 cmp "$work/source.tar" "$work/archive.tar"
+identity="$("$bin" verify-backup --source "$work/source.tar")"
+read -r bytes digest < <(python3 -c 'import json,sys; value=json.load(sys.stdin); print(value["bytes"],value["blake3"])' <<< "$identity")
+"$bin" verify-backup --source "$work/archive.tar" --bytes "$bytes" --blake3 "$digest"
+cp "$work/archive.tar" "$work/changed.tar"
+python3 - "$work/changed.tar" <<'PYTHON'
+import sys
+with open(sys.argv[1], "r+b") as file:
+    byte = file.read(1)
+    file.seek(0)
+    file.write(bytes([byte[0] ^ 1]))
+PYTHON
+if "$bin" verify-backup --source "$work/changed.tar" --bytes "$bytes" --blake3 "$digest"; then
+  echo "same-length archive corruption was accepted" >&2
+  exit 1
+fi
 relay=(backup-transfer --mode relay --source "$work/source.tar"
   --state-dir "$work/relay" --destination-state-dir "$work/destination"
   --output "$work/relay.tar" --relay-max-bytes 2097232 --destination-max-bytes 2097232)
