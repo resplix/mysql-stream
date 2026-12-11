@@ -36,8 +36,10 @@ fn barrier(args: &[&str], phase: &str) -> Child {
     let (send, receive) = mpsc::channel();
     thread::spawn(move || {
         let mut line = String::new();
-        let _ = BufReader::new(stdout).read_line(&mut line);
+        let mut stdout = BufReader::new(stdout);
+        let _ = stdout.read_line(&mut line);
         let _ = send.send(line);
+        let _ = std::io::copy(&mut stdout, &mut std::io::sink());
     });
     let line = receive
         .recv_timeout(Duration::from_secs(30))
@@ -257,13 +259,15 @@ fn live_snapshot(state: &Path, src: &str, dst: &str, source: &mut Conn, target: 
     source
         .query_drop("UPDATE live_fixture.items SET value_='after'")
         .unwrap();
-    // Releasing the intentional crash barrier fails closed. A subsequent job
-    // demonstrates both live worker views under concurrent writes below.
-    child.stdin.take().unwrap().write_all(b"finish\n").unwrap();
-    assert!(!child.wait().unwrap().success());
-    invoke(&args);
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"continue\n")
+        .unwrap();
+    assert!(child.wait().unwrap().success());
     let rows: Vec<String> = target
         .query("SELECT value_ FROM live_fixture.items ORDER BY group_id")
         .unwrap();
-    assert_eq!(rows, ["after", "after"]);
+    assert_eq!(rows, ["before", "before"]);
 }
