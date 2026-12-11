@@ -2,6 +2,25 @@
 
 **Verifiable Change Data Capture for MySQL — InnoDB-aware parallel extraction, GTID-based recovery, atomic shard checkpoints, and Merkle integrity verification.**
 
+## Physical backup transfer
+
+The Rust CLI transfers a completed, immutable physical backup archive. For a cold backup, cleanly stop MySQL and include its complete data and redo files and the matching configuration. Use a compatible stopped restore instance with an empty data area. The CLI runs the transfer and verifies the bytes. Use MySQL's documented procedures to create and activate the backup. [MySQL 8.4 InnoDB backup documentation](https://dev.mysql.com/doc/refman/8.4/en/innodb-backup.html).
+
+```bash
+cargo build --locked
+
+target/debug/mysql-stream backup-transfer --source /snapshots/mysql.tar \
+  --state-dir ./archive-state --output /restore/mysql.tar
+
+target/debug/mysql-stream backup-transfer --mode relay --source /snapshots/mysql.tar \
+  --state-dir ./relay-state --destination-state-dir /restore/state \
+  --output /restore/relayed-mysql.tar
+```
+
+Archive mode publishes the verified backup file after transfer. Relay mode writes into a private restore file while the shared relay bounds both WAL spools. Rerun the same command with the same immutable source and job paths after an interruption. The restore area must have room for the completed data. These commands cover the physical backup stage. The GTID and binlog design below describes later work.
+
+Run `bash test/test-physical.sh` after building to verify both modes and restore the cold backup in disposable MySQL 8.4 containers.
+
 ## Overview
 
 `mysql-stream` is an experimental data movement and change data capture (CDC) engine built around MySQL and InnoDB storage and replication primitives.
