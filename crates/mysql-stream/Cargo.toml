@@ -10,3 +10,5 @@ description = "CLI for resumable physical MySQL backup transfer"
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 mysql-stream-core = { path = "../mysql-stream-core", version = "=0.1.0" }
+hex = "0.4"
+serde_json = "1"
