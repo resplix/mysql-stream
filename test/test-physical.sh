@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+bin="${MYSQL_STREAM_BIN:-./target/debug/mysql-stream}"
+image="${MYSQL_IMAGE:-mysql:8.4}"
+password=local-test-password
+work="$(mktemp -d)"
+containers=()
+cleanup() {
+  if (("${#containers[@]}")); then docker rm -fv "${containers[@]}" >/dev/null 2>&1 || true; fi
+  rm -rf "$work"
+}
+trap cleanup EXIT
+
+sql() { docker exec "$1" env MYSQL_PWD="$password" mysql -uroot -Nse "$2"; }
+ready() {
+  for _ in {1..60}; do
+    if [[ "$(sql "$1" 'select @@skip_networking' 2>/dev/null || true)" == 0 ]]; then return; fi
+    sleep 1
+  done
+  docker logs --tail 30 "$1"
+  return 1
+}
+
+source="$(docker run -d -e "MYSQL_ROOT_PASSWORD=$password" "$image")"
+containers+=("$source")
+ready "$source"
+sql "$source" 'create database relaytest; create table relaytest.items(id int primary key, payload varchar(32)) engine=InnoDB; insert into relaytest.items values (1,"retained"), (2,"restored"); set global innodb_fast_shutdown=0;'
+docker stop --time 60 "$source" >/dev/null
+test "$(docker inspect -f '{{.State.ExitCode}}' "$source")" = 0
+docker cp "$source:/var/lib/mysql/." - > "$work/source.tar"
+
+"$bin" backup-transfer --source "$work/source.tar" --state-dir "$work/archive" --output "$work/archive.tar"
+"$bin" backup-transfer --source "$work/source.tar" --state-dir "$work/archive" --output "$work/archive.tar"
+cmp "$work/source.tar" "$work/archive.tar"
+relay=(backup-transfer --mode relay --source "$work/source.tar"
+  --state-dir "$work/relay" --destination-state-dir "$work/destination"
+  --output "$work/relay.tar" --relay-max-bytes 2097232 --destination-max-bytes 2097232)
+"$bin" "${relay[@]}"
+"$bin" "${relay[@]}"
+cmp "$work/source.tar" "$work/relay.tar"
+
+restored="$(docker create -e "MYSQL_ROOT_PASSWORD=$password" "$image")"
+containers+=("$restored")
+docker cp - "$restored:/var/lib/mysql" < "$work/relay.tar"
+docker start "$restored" >/dev/null
+ready "$restored"
+test "$(sql "$restored" 'select group_concat(payload order by id) from relaytest.items')" = retained,restored
+echo 'Verified archive and bounded relay transfer of a cold MySQL backup and restored the InnoDB rows.'
