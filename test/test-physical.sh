@@ -56,10 +56,12 @@ relay=(backup-transfer --mode relay --source "$work/source.tar"
 "$bin" "${relay[@]}"
 cmp "$work/source.tar" "$work/relay.tar"
 
-restored="$(docker create --network none -e "MYSQL_ROOT_PASSWORD=$password" "$image")"
-containers+=("$restored")
-docker cp - "$restored:/var/lib/mysql" < "$work/relay.tar"
-docker start "$restored" >/dev/null
-ready "$restored"
-test "$(sql "$restored" 'select group_concat(payload order by id) from relaytest.items')" = retained,restored
-echo 'Verified archive and bounded relay transfer of a cold MySQL backup and restored the InnoDB rows.'
+for mode in archive relay; do
+  restored="$(docker create --network none -e "MYSQL_ROOT_PASSWORD=$password" "$image")"
+  containers+=("$restored")
+  docker cp - "$restored:/var/lib/mysql" < "$work/$mode.tar"
+  docker start "$restored" >/dev/null
+  ready "$restored"
+  test "$(sql "$restored" 'select group_concat(payload order by id) from relaytest.items')" = retained,restored
+done
+echo 'Verified archive and bounded relay transfers and independently restored the InnoDB rows from each.'
