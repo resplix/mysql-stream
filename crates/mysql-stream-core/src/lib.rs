@@ -1,4 +1,4 @@
-//! Transfer a completed physical MySQL backup to a restore filesystem.
+//! MySQL physical backup transfer, snapshot migration, and binlog recovery.
 
 use std::{
     fs::{self, File},
@@ -90,18 +90,27 @@ fn matching_output(source: &Path, output: &Path) -> Result<Option<BackupIdentity
         Err(error) => return Err(error.into()),
         Ok(metadata) => ensure!(metadata.is_file(), "archive output is not a regular file"),
     }
-    let expected = fingerprint(File::open(source)?)?;
-    let mut file = File::open(output)?;
-    ensure!(
-        fingerprint(&mut file)? == expected,
-        "archive output already exists with different contents"
-    );
-    file.sync_all()?;
+    let expected = fingerprint_backup(source)?;
+    verify_backup(output, expected).context("archive output already exists with different contents")?;
+    File::open(output)?.sync_all()?;
     #[cfg(unix)]
     if let Some(parent) = output.parent() {
         File::open(parent)?.sync_all()?;
     }
     Ok(Some(expected))
+}
+
+/// Compute the length and BLAKE3 identity of a completed backup artifact.
+pub fn fingerprint_backup(path: &Path) -> Result<BackupIdentity> {
+    let input = File::open(path)?;
+    ensure!(input.metadata()?.is_file(), "backup must be a regular file");
+    Ok(fingerprint(input)?)
+}
+
+/// Verify a saved artifact against its previously recorded identity.
+pub fn verify_backup(path: &Path, expected: BackupIdentity) -> Result<()> {
+    ensure!(fingerprint_backup(path)? == expected, "backup length or BLAKE3 digest differs");
+    Ok(())
 }
 
 fn fingerprint(mut input: impl io::Read) -> io::Result<BackupIdentity> {
