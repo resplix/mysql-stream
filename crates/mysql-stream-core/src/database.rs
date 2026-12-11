@@ -8,13 +8,20 @@ pub(crate) const INTERNAL: &str = "`_mysql_stream`";
 
 pub(crate) fn connect(url: &str) -> Result<Conn> {
     let opts = Opts::from_url(url).map_err(|_| anyhow::anyhow!("invalid MySQL connection URL"))?;
-    let mut connection = Conn::new(OptsBuilder::from_opts(opts)
-        .tcp_connect_timeout(Some(Duration::from_secs(10)))
-        .read_timeout(Some(Duration::from_secs(30)))
-        .write_timeout(Some(Duration::from_secs(30))))?;
+    let mut connection = Conn::new(
+        OptsBuilder::from_opts(opts)
+            .tcp_connect_timeout(Some(Duration::from_secs(10)))
+            .read_timeout(Some(Duration::from_secs(30)))
+            .write_timeout(Some(Duration::from_secs(30))),
+    )?;
     connection.query_drop("SET SESSION time_zone = '+00:00'")?;
-    let version: String = connection.query_first("SELECT VERSION()")?.context("server version missing")?;
-    ensure!(version.starts_with("8.4.") && !version.contains("MariaDB"), "MySQL 8.4 is required");
+    let version: String = connection
+        .query_first("SELECT VERSION()")?
+        .context("server version missing")?;
+    ensure!(
+        version.starts_with("8.4.") && !version.contains("MariaDB"),
+        "MySQL 8.4 is required"
+    );
     Ok(connection)
 }
 
@@ -32,8 +39,19 @@ pub(crate) fn identity(conn: &mut Conn) -> Result<(String, String)> {
 }
 
 pub(crate) fn validate_schema(schema: &str) -> Result<()> {
-    ensure!(!schema.is_empty() && !["_mysql_stream", "mysql", "sys", "information_schema", "performance_schema"]
-        .iter().any(|reserved| schema.eq_ignore_ascii_case(reserved)), "select a user schema");
+    ensure!(
+        !schema.is_empty()
+            && ![
+                "_mysql_stream",
+                "mysql",
+                "sys",
+                "information_schema",
+                "performance_schema"
+            ]
+            .iter()
+            .any(|reserved| schema.eq_ignore_ascii_case(reserved)),
+        "select a user schema"
+    );
     Ok(())
 }
 
@@ -55,25 +73,41 @@ pub(crate) struct Table {
 
 impl Table {
     pub fn names(&self) -> String {
-        self.columns.iter().map(|column| quote(&column.name)).collect::<Vec<_>>().join(",")
+        self.columns
+            .iter()
+            .map(|column| quote(&column.name))
+            .collect::<Vec<_>>()
+            .join(",")
     }
 
     pub fn keys(&self) -> String {
-        self.keys.iter().map(|&index| quote(&self.columns[index].name)).collect::<Vec<_>>().join(",")
+        self.keys
+            .iter()
+            .map(|&index| quote(&self.columns[index].name))
+            .collect::<Vec<_>>()
+            .join(",")
     }
 
     pub fn order(&self) -> String {
         if self.keys.is_empty() {
             // A bytewise ordering preserves duplicates and avoids collation ties.
-            self.columns.iter().map(|column| format!("CAST({} AS BINARY)", quote(&column.name)))
-                .collect::<Vec<_>>().join(",")
+            self.columns
+                .iter()
+                .map(|column| format!("CAST({} AS BINARY)", quote(&column.name)))
+                .collect::<Vec<_>>()
+                .join(",")
         } else {
             self.keys()
         }
     }
 
     pub fn insert(&self, schema: &str) -> String {
-        format!("INSERT INTO {} ({}) VALUES ({})", qualified(schema, &self.name), self.names(), placeholders(self.columns.len()))
+        format!(
+            "INSERT INTO {} ({}) VALUES ({})",
+            qualified(schema, &self.name),
+            self.names(),
+            placeholders(self.columns.len())
+        )
     }
 }
 
@@ -85,10 +119,16 @@ pub(crate) fn tables(conn: &mut Conn, schema: &str) -> Result<Vec<Table>> {
     validate_schema(schema)?;
     let objects: Vec<(String, String)> = conn.exec(
         "SELECT TABLE_NAME, ENGINE FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA=? AND TABLE_TYPE='BASE TABLE' ORDER BY BINARY TABLE_NAME", (schema,))?;
-    ensure!(!objects.is_empty(), "schema {schema} contains no base tables");
+    ensure!(
+        !objects.is_empty(),
+        "schema {schema} contains no base tables"
+    );
     let mut result = Vec::with_capacity(objects.len());
     for (name, engine) in objects {
-        ensure!(engine.eq_ignore_ascii_case("InnoDB"), "table {name} must use InnoDB");
+        ensure!(
+            engine.eq_ignore_ascii_case("InnoDB"),
+            "table {name} must use InnoDB"
+        );
         let columns = conn.exec_map(
             "SELECT COLUMN_NAME, COLUMN_TYPE, COLLATION_NAME, IS_NULLABLE, EXTRA FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA=? AND TABLE_NAME=? ORDER BY ORDINAL_POSITION",
             (schema, &name),
@@ -99,22 +139,47 @@ pub(crate) fn tables(conn: &mut Conn, schema: &str) -> Result<Vec<Table>> {
         let columns: Vec<Column> = columns;
         ensure!(!columns.is_empty(), "missing columns in table {name}");
         for column in &columns {
-            ensure!(!column.extra.contains("VIRTUAL GENERATED") && !column.extra.contains("STORED GENERATED"),
-                "generated column {} in {name} is unsupported", column.name);
+            ensure!(
+                !column.extra.contains("VIRTUAL GENERATED")
+                    && !column.extra.contains("STORED GENERATED"),
+                "generated column {} in {name} is unsupported",
+                column.name
+            );
         }
-        let keys = keys.iter().map(|key| {
-            columns.iter().position(|col| Some(&col.name) == key.as_ref()).context("primary key column missing")
-        }).collect::<Result<Vec<_>>>()?;
-        result.push(Table { name, columns, keys });
+        let keys = keys
+            .iter()
+            .map(|key| {
+                columns
+                    .iter()
+                    .position(|col| Some(&col.name) == key.as_ref())
+                    .context("primary key column missing")
+            })
+            .collect::<Result<Vec<_>>>()?;
+        result.push(Table {
+            name,
+            columns,
+            keys,
+        });
     }
     Ok(result)
 }
 
 pub(crate) fn target_matches(conn: &mut Conn, schema: &str, source: &[Table]) -> Result<()> {
-    ensure!(tables(conn, schema)? == source, "source and target table definitions differ");
-    let triggers: u64 = conn.exec_first("SELECT COUNT(*) FROM INFORMATION_SCHEMA.TRIGGERS WHERE TRIGGER_SCHEMA=?", (schema,))?.unwrap_or_default();
+    ensure!(
+        tables(conn, schema)? == source,
+        "source and target table definitions differ"
+    );
+    let triggers: u64 = conn
+        .exec_first(
+            "SELECT COUNT(*) FROM INFORMATION_SCHEMA.TRIGGERS WHERE TRIGGER_SCHEMA=?",
+            (schema,),
+        )?
+        .unwrap_or_default();
     let foreign_keys: u64 = conn.exec_first("SELECT COUNT(*) FROM INFORMATION_SCHEMA.REFERENTIAL_CONSTRAINTS WHERE CONSTRAINT_SCHEMA=? OR UNIQUE_CONSTRAINT_SCHEMA=?", (schema, schema))?.unwrap_or_default();
-    ensure!(triggers == 0 && foreign_keys == 0, "target schema must be prepared without triggers or foreign keys");
+    ensure!(
+        triggers == 0 && foreign_keys == 0,
+        "target schema must be prepared without triggers or foreign keys"
+    );
     Ok(())
 }
 
@@ -171,7 +236,14 @@ impl Merkle {
     pub fn row(&mut self, row: &Row) -> Result<()> {
         let mut hash = Sha256::new();
         hash.update([0]);
-        serde_json::to_writer(&mut hash, &row.clone().unwrap().into_iter().map(KeyValue::from).collect::<Vec<_>>())?;
+        serde_json::to_writer(
+            &mut hash,
+            &row.clone()
+                .unwrap()
+                .into_iter()
+                .map(KeyValue::from)
+                .collect::<Vec<_>>(),
+        )?;
         self.push(hash.finalize().into());
         Ok(())
     }
@@ -189,7 +261,10 @@ impl Merkle {
     }
 
     pub fn root(self) -> Hash {
-        self.nodes.into_iter().flatten().reduce(|right, left| parent(left, right))
+        self.nodes
+            .into_iter()
+            .flatten()
+            .reduce(|right, left| parent(left, right))
             .unwrap_or_else(|| Sha256::digest([2]).into())
     }
 }
