@@ -1,5 +1,16 @@
 //! MySQL physical backup transfer, snapshot migration, and binlog recovery.
 
+mod database;
+mod journal;
+mod snapshot;
+
+pub use database::KeyValue;
+pub use snapshot::{
+    MigrationOptions, MigrationReport, ShardDigest, ShardMismatch, ShardRange, SnapshotAnchor,
+    SnapshotMode, SnapshotOptions, SnapshotPlan, VerificationReport, migrate, plan_snapshot,
+    verify_snapshot,
+};
+
 use std::{
     fs::{self, File},
     io,
