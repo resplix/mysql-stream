@@ -138,3 +138,18 @@ fn fingerprint(mut input: impl io::Read) -> io::Result<BackupIdentity> {
         blake3: *digest.finalize().as_bytes(),
     })
 }
+
+#[cfg(feature = "chaos")]
+pub(crate) fn crash_barrier(phase: &str) -> anyhow::Result<()> {
+    use std::io::{self, Write};
+
+    if std::env::var("MYSQL_STREAM_CRASH_BARRIER").as_deref() == Ok(phase) {
+        let mut out = io::stdout().lock();
+        writeln!(out, "barrier={phase}")?;
+        out.flush()?;
+        drop(out);
+        io::stdin().read_line(&mut String::new())?;
+        anyhow::bail!("crash barrier was released without a process kill");
+    }
+    Ok(())
+}
