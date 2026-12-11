@@ -1,196 +1,65 @@
 # mysql-stream
 
-**Verifiable Change Data Capture for MySQL — InnoDB-aware parallel extraction, GTID-based recovery, atomic shard checkpoints, and Merkle integrity verification.**
+Rust library and CLI for MySQL 8.4 physical backup transfer, concurrent InnoDB snapshot migration, GTID catch-up, and range verification.
 
-## Physical backup transfer
+## Build and run
 
-The Rust CLI transfers a completed, immutable physical backup archive. For a cold backup, cleanly stop MySQL and include its complete data and redo files and the matching configuration. Use a compatible stopped restore instance with an empty data area. The CLI runs the transfer and verifies the bytes. Use MySQL's documented procedures to create and activate the backup. [MySQL 8.4 InnoDB backup documentation](https://dev.mysql.com/doc/refman/8.4/en/innodb-backup.html).
-
-```bash
+```sh
 cargo build --locked
-
-target/debug/mysql-stream backup-transfer --source /snapshots/mysql.tar \
-  --state-dir ./archive-state --output /restore/mysql.tar
-
-target/debug/mysql-stream backup-transfer --mode relay --source /snapshots/mysql.tar \
-  --state-dir ./relay-state --destination-state-dir /restore/state \
-  --output /restore/relayed-mysql.tar
-```
-
-Archive mode publishes the verified backup file after transfer. Relay mode writes into a private restore file while the shared relay bounds both WAL spools. Rerun the same command with the same immutable source and job paths after an interruption. The restore area must have room for the completed data. Archive publication requires hard-link support on the target filesystem. Adjust the spool limits with `--relay-max-bytes` and `--destination-max-bytes`, and the free-space reserve with `--minimum-free-bytes`. These commands cover the physical backup stage. The GTID and binlog design below describes later work.
-
-Run `bash test/test-physical.sh` after building to verify both modes and restore the cold backup in disposable MySQL 8.4 containers.
-
-## Overview
-
-`mysql-stream` is an experimental data movement and change data capture (CDC) engine built around MySQL and InnoDB storage and replication primitives.
-
-It explores how InnoDB clustered indexes, consistent transaction snapshots, and row-based binary logs can be combined into a parallel, crash-resumable data extraction and replication pipeline.
-
-Rather than treating a database export as a single long-running operation, `mysql-stream` decomposes extraction into independently executable ranges, persists progress at shard boundaries, and tracks subsequent changes through MySQL's binary log and Global Transaction Identifiers (GTIDs).
-
-The objective is to make large-scale MySQL data movement parallelizable, resumable, and independently verifiable.
-
-## Motivation
-
-Large MySQL deployments introduce several challenges during data movement:
-
-- **Export bottlenecks:** Large logical exports can become constrained by limited extraction parallelism.
-- **Interrupted transfers:** A failed worker should not require restarting an entire multi-terabyte export.
-- **Consistency:** Parallel extraction must preserve a coherent snapshot while transactions continue modifying the source database.
-- **Incremental synchronization:** Changes occurring during extraction must be captured and replayed without gaps or duplication.
-- **Integrity verification:** Successful writes do not independently establish that source and destination data are identical.
-
-`mysql-stream` investigates a pipeline that addresses these problems through database-aware partitioning, durable checkpoints, transaction coordinates, and cryptographic verification.
-
-## Architecture
-
-The proposed pipeline consists of five major stages:
-
-1. **Snapshot coordination:** Establish a consistent InnoDB read view and capture the corresponding binlog/GTID replication coordinates.
-2. **Range planning:** Partition tables into bounded primary-key ranges aligned with InnoDB clustered-index ordering where possible.
-3. **Parallel extraction:** Execute independent range scans using coordinated snapshot semantics.
-4. **Incremental CDC:** Capture row-based binary log events from the established replication boundary.
-5. **Integrity verification:** Generate and verify batch-level hashes and Merkle proofs against destination data.
-
-## Core Design
-
-| Component | Responsibility |
-|---|---|
-| Range planner | Partition tables into independently executable primary-key ranges. |
-| Snapshot coordinator | Coordinate consistent reads and replication coordinates. |
-| Shard workers | Execute parallel extraction and persist progress. |
-| Checkpoint manager | Atomically persist per-shard recovery state. |
-| Binlog processor | Consume row-based events and track GTID progress. |
-| Integrity engine | Generate batch hashes and Merkle proofs. |
-
-## Key Design Decisions
-
-### InnoDB-Aware Range Sharding
-
-InnoDB stores clustered-index records according to primary-key ordering. `mysql-stream` uses this property to investigate bounded range extraction.
-
-The planner should account for:
-
-- Primary-key distribution and skew.
-- Non-integer and composite primary keys.
-- Secondary-index access patterns.
-- Tables without explicit primary keys.
-- Buffer pool pressure and concurrent OLTP workloads.
-
-### Consistent Snapshot and GTID Coordinates
-
-Parallel extraction requires a coherent snapshot boundary.
-
-The snapshot coordinator establishes the transaction read view and associates it with the corresponding binary log position and GTID state.
-
-Workers must share compatible snapshot semantics; independently opening transactions does not automatically guarantee that every worker observes the same database state.
-
-The captured replication boundary subsequently provides the starting point for incremental CDC.
-
-### Crash-Resumable Checkpoints
-
-Each shard maintains independent progress information.
-
-Checkpoint state may include:
-
-- Table and shard identifiers.
-- Lower and upper extraction boundaries.
-- Last committed extraction position.
-- Snapshot identifier.
-- Batch sequence number.
-- Integrity metadata.
-
-Checkpoint updates use atomic persistence techniques, such as temporary-file writes followed by rename, to avoid exposing partially written checkpoint state.
-
-### Row-Based Binary Log CDC
-
-The engine investigates MySQL row-based binary logging (`binlog_format=ROW`) and GTID tracking for incremental synchronization.
-
-The CDC processor must handle:
-
-- Transaction boundaries.
-- GTID progression.
-- Duplicate event delivery.
-- Binlog rotation.
-- Purged binary logs.
-- Recovery from previously committed positions.
-
-### Merkle Integrity Verification
-
-The integrity engine computes hashes over extracted batches and organizes them into Merkle trees.
-
-This enables verification of individual batches and proofs of inclusion without requiring every verification operation to compare an entire dataset.
-
-SHA-256 is the proposed initial hashing algorithm.
-
-## Repository Structure
-
-```text
-mysql-stream/
-├── README.md
-├── docker/
-│   └── docker-compose.yml
-├── rust/
-│   ├── cmd/
-│   │   ├── coordinator/
-│   │   └── mysql-stream/
-│   └── internal/
-│       ├── range/
-│       ├── shard/
-│       ├── snapshot/
-│       ├── migrate/
-│       ├── binlog/
-│       └── checkpoint/
-├── test/
-│   └── test-migration.sh
-└── Makefile
-```
-
-## Quickstart
-
-### Prerequisites
-
-- Latest version of Rust Stable
-- Docker and Docker Compose
-- MySQL client tools
-
-### Start the infrastructure
-
-```bash
 make db-start
 make dataset
-```
-
-### Run the end-to-end pipeline
-
-```bash
-make e2e
-```
-
-### Individual operations
-
-```bash
+make plan
 make migrate
 make verify
 make binlog-stream
-make db-reset
 ```
 
-The commands above describe the intended development interface and depend on their corresponding implementations being available.
+The Make targets use two disposable MySQL 8.4 instances on loopback. The dataset target prepares the schema in both and seeds only the source. `make db-reset` removes the development containers and their data volumes. Use a new state directory for a new migration.
 
-## Research Questions
+The CLI delegates to `mysql-stream-core`. Its public operations are `fingerprint_backup`, `verify_backup`, `transfer_backup`, `plan_snapshot`, `migrate`, `stream_binlog`, `verify_snapshot`, and `verify_catchup`. The library uses the Rust MySQL driver for SQL and binlog I/O. MySQL shell commands in the tests provide fixtures and independently check physical restores.
 
-1. How should range planning handle skewed, composite, UUID, and non-integer primary keys?
-2. How can parallel workers share consistent snapshot semantics without introducing excessive coordination overhead?
-3. What concurrency levels maximize extraction throughput without degrading OLTP performance?
-4. How should the engine recover when required binary log segments have been purged?
-5. How should transaction boundaries be preserved across snapshot extraction and incremental CDC?
-6. How does this architecture compare with `mysqldump`, MySQL Shell parallel utilities, and physical backup workflows?
+## Physical backups
 
-## Project Status
+Transfer an immutable archive from a cleanly stopped MySQL instance. Include all required data, redo, and configuration files, and restore into a compatible stopped instance. [MySQL InnoDB backup documentation](https://dev.mysql.com/doc/refman/8.4/en/innodb-backup.html).
 
-Experimental engineering project. The repository investigates database-aware extraction, crash recovery, CDC, and verifiable data movement.
+```sh
+mysql-stream backup-transfer --source /snapshots/mysql.tar \\
+  --state-dir ./archive-state --output /restore/mysql.tar
+
+mysql-stream backup-transfer --mode relay --source /snapshots/mysql.tar \\
+  --state-dir ./relay-state --destination-state-dir /restore/state \\
+  --output /restore/relayed-mysql.tar
+
+mysql-stream verify-backup --source /snapshots/mysql.tar
+mysql-stream verify-backup --source /restore/mysql.tar --bytes "$SIZE" --blake3 "$DIGEST"
+```
+
+Archive mode publishes a verified artifact using a hard link in the output filesystem. Relay mode writes into a private restore file while bounded WAL spools track progress. Keep the source and job paths unchanged on restart. Use `--relay-max-bytes`, `--destination-max-bytes`, and `--minimum-free-bytes` to tune storage. Use the restore file after verification succeeds. Physical backup creation and database activation follow the deployment’s own procedures.
+
+## Snapshot migration and verification
+
+Supply a user schema with matching, precreated InnoDB tables and an empty target for new jobs. Keep target application writes paused. Target tables require durable commits and a loading schema without triggers or foreign keys.
+
+- **Frozen mode** is the CLI default. Use an immutable, `super_read_only` MySQL copy with stopped replication appliers. The library binds the job to the source, GTID set, target, and original shard plan. Rerun with the same state directory to recover committed batches and unfinished ranges.
+- **Live mode** uses a global read lock while starting worker read views and recording the source GTID set. Workers scan after releasing the lock. A process crash or lost worker read view requires a new state directory and empty target tables. The CLI reports that restart requirement and preserves the previous state.
+- **Ranges** are typed primary-key intervals sampled by row count. Prepared keyset queries support sparse, composite, and noninteger keys. Tables without a primary key use one serial transaction and restart at the table boundary. Worker count, range rows, and batch rows are configurable.
+- **Verification** hashes canonical typed rows with SHA-256, then compares Merkle roots and row counts per range. The CLI returns a nonzero status for a mismatch. After catch-up, pass `verify --at-gtid "$GTID_SET" --state-dir "$STATE_DIR"` with source writes paused at that boundary and the target held there.
+
+## GTID catch-up
+
+```sh
+mysql-stream binlog-stream --source "$MYSQL_SOURCE" --target "$MYSQL_TARGET" \\
+  --schema "$SCHEMA" --state-dir "$STATE_DIR" --server-id 5103 \\
+  --until-gtid "$GTID_SET"
+```
+
+Use a unique replication client ID. Omit `--until-gtid` to follow the source continuously. The baseline comes from the completed local migration. For a physical restore, provide the exact backup GTID set with `--baseline-gtid` and keep it unchanged across runs.
+
+The source must use GTID mode, row-based binlogging, full row images and metadata, and uncompressed binlog transactions. The core journals a commit before applying its rows, and inserts the GTID receipt in the same target transaction as those rows. It replays a pending commit before reconnecting. A required GTID purged from the source and absent from local state requires a new baseline. The initial decoder stops at tagged GTIDs, DDL or other unsupported statements, partial row images, and ambiguous keyless updates or deletes. [MySQL GTID auto-positioning](https://dev.mysql.com/doc/refman/8.4/en/replication-gtids-auto-positioning.html).
+
+## Tests
+
+`cargo test --workspace --locked` runs local Rust tests. `make e2e` requires Docker and Python 3, then restores a cold backup and runs snapshot and binlog crash recovery against disposable instances.
 
 ## License
 
