@@ -6,6 +6,9 @@ license.workspace = true
 repository.workspace = true
 description = "Resumable physical backup transfer for MySQL"
 
+[features]
+chaos = []
+
 [dependencies]
 anyhow = "1"
 blake3 = "1"

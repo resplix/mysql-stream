@@ -699,9 +699,11 @@ dependencies = [
  "anyhow",
  "clap",
  "hex",
+ "mysql",
  "mysql-stream-core",
  "serde",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]
