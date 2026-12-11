@@ -23,7 +23,7 @@ ready() {
   return 1
 }
 
-source="$(docker run -d -e "MYSQL_ROOT_PASSWORD=$password" "$image")"
+source="$(docker run -d --network none -e "MYSQL_ROOT_PASSWORD=$password" "$image")"
 containers+=("$source")
 ready "$source"
 sql "$source" 'create database relaytest; create table relaytest.items(id int primary key, payload varchar(32)) engine=InnoDB; insert into relaytest.items values (1,"retained"), (2,"restored"); set global innodb_fast_shutdown=0;'
@@ -56,7 +56,7 @@ relay=(backup-transfer --mode relay --source "$work/source.tar"
 "$bin" "${relay[@]}"
 cmp "$work/source.tar" "$work/relay.tar"
 
-restored="$(docker create -e "MYSQL_ROOT_PASSWORD=$password" "$image")"
+restored="$(docker create --network none -e "MYSQL_ROOT_PASSWORD=$password" "$image")"
 containers+=("$restored")
 docker cp - "$restored:/var/lib/mysql" < "$work/relay.tar"
 docker start "$restored" >/dev/null

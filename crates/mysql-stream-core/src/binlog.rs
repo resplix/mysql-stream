@@ -198,16 +198,23 @@ pub fn stream_binlog(options: &BinlogOptions) -> Result<BinlogReport> {
             && receipt_count <= state.transactions + u64::from(state.pending.is_some()),
         "target CDC receipts disagree with the local WAL"
     );
-    if let Some((sequence, gtid)) = state.pending.take() {
-        apply(&mut target, &mut journal, &binding, &job, sequence, &gtid)?;
-        state.applied.include(&gtid)?;
-        state.transactions += 1;
-    }
     let goal = options
         .until_gtid
         .as_deref()
         .map(GtidSet::parse)
         .transpose()?;
+    if let Some(goal) = &goal {
+        ensure!(
+            goal.contains(&state.applied),
+            "requested GTID boundary precedes target progress"
+        );
+    }
+    if let Some((sequence, gtid)) = state.pending.take() {
+        require_before_cutoff(goal.as_ref(), &gtid)?;
+        apply(&mut target, &mut journal, &binding, &job, sequence, &gtid)?;
+        state.applied.include(&gtid)?;
+        state.transactions += 1;
+    }
     let mut retries = 0;
     while goal
         .as_ref()
@@ -255,7 +262,7 @@ pub fn stream_binlog(options: &BinlogOptions) -> Result<BinlogReport> {
             }
             Ok(false) => bail!(
                 "binlog disconnected repeatedly; rerun to continue from {}",
-                state.applied.to_string()
+                state.applied
             ),
             Err(error) => return Err(error),
         }
@@ -305,6 +312,9 @@ fn capture(
     while let Some(event) = stream.next() {
         let event = match event {
             Ok(event) => event,
+            Err(mysql::Error::MySqlError(error)) if matches!(error.code, 1053 | 1317 | 1927) => {
+                break;
+            }
             Err(error) if error.is_connectivity_error() => break,
             Err(error) => return Err(error.into()),
         };
@@ -340,6 +350,7 @@ fn capture(
                 journal.commit(&Record::Commit)?;
                 #[cfg(feature = "chaos")]
                 crate::crash_barrier("binlog_after_capture")?;
+                require_before_cutoff(goal, &gtid)?;
                 apply(target, journal, binding, job, sequence, &gtid)?;
                 state.applied.include(&gtid)?;
                 state.transactions += 1;
@@ -361,6 +372,16 @@ fn capture(
         journal.commit(&Record::Abandon)?;
     }
     Ok(false)
+}
+
+fn require_before_cutoff(goal: Option<&GtidSet>, gtid: &str) -> Result<()> {
+    if let Some(goal) = goal {
+        ensure!(
+            goal.contains(&GtidSet::parse(gtid)?),
+            "requested GTID set is not a complete commit boundary; stopped before {gtid}"
+        );
+    }
+    Ok(())
 }
 
 fn capture_rows(
