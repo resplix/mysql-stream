@@ -61,7 +61,7 @@ The source must use GTID mode, row-based binlogging, full row images and metadat
 
 1. Start `migrate --snapshot-mode live` with a new state directory and keep target application writes paused. Retain the migration report's source GTID anchor.
 2. Run `binlog-stream` with the same state directory. To catch up in stages, record `SELECT @@GLOBAL.gtid_executed` on the source and pass the result to `--until-gtid`.
-3. Pause source application writes and replication appliers, then record the final source GTID set. Run `binlog-stream --until-gtid "$GTID_SET"` and `verify --at-gtid "$GTID_SET" --state-dir "$STATE_DIR"`. Use the same source, target, and schema throughout. Switch traffic only after verification reports zero mismatches.
+3. Pause source application writes and replication appliers, enable `super_read_only` for frozen verification, then record the final source GTID set. Run `binlog-stream --until-gtid "$GTID_SET"` and `verify --at-gtid "$GTID_SET" --state-dir "$STATE_DIR"`. Use the same source, target, and schema throughout. Switch traffic only after verification reports zero mismatches.
 4. If the live snapshot fails before completion, restart with a fresh state directory and empty prepared target tables. If catch-up fails because required GTIDs were purged and the journal lacks them, take a new baseline and restart catch-up from that baseline. Keep the failed job's state for diagnosis.
 
 ## Tests and release
