@@ -137,6 +137,8 @@ impl Snapshot {
         }
         if options.mode == SnapshotMode::Live {
             control.query_drop("UNLOCK TABLES")?;
+            #[cfg(feature = "chaos")]
+            crate::crash_barrier("live_snapshot_open")?;
         } else {
             ensure!(
                 identity(&mut control)? == (server_uuid.clone(), gtid.clone()),
@@ -494,6 +496,8 @@ impl Worker<'_> {
                 };
                 insert_receipt(&mut tx, self.job, range.id, &receipt)?;
                 tx.commit()?;
+                #[cfg(feature = "chaos")]
+                crate::crash_barrier("snapshot_after_target_commit")?;
                 self.record(Record::Batch {
                     shard: range.id,
                     receipt: receipt.clone(),
@@ -537,6 +541,8 @@ impl Worker<'_> {
                 )?;
                 insert_receipt(&mut tx, self.job, range.id, &receipt)?;
                 tx.commit()?;
+                #[cfg(feature = "chaos")]
+                crate::crash_barrier("snapshot_after_target_commit")?;
                 self.record(Record::Batch {
                     shard: range.id,
                     receipt: receipt.clone(),
