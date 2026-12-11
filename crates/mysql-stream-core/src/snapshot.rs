@@ -133,6 +133,10 @@ impl Snapshot {
 
         let (server_uuid, gtid) = identity(&mut control)?;
         for conn in &mut readers {
+            ensure!(
+                identity(conn)?.0 == server_uuid,
+                "snapshot workers must connect to the same MySQL instance"
+            );
             begin_read(conn)?;
         }
         if options.mode == SnapshotMode::Live {
@@ -314,7 +318,7 @@ pub fn migrate(options: &MigrationOptions) -> Result<MigrationReport> {
         }
         ensure!(
             snapshot_options.mode == SnapshotMode::Frozen,
-            "live read views were lost; start a fresh job with empty target tables and a new state directory"
+            crate::MysqlStreamError::LiveSnapshotLost
         );
     }
 
