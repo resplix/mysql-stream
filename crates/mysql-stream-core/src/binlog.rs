@@ -187,6 +187,17 @@ pub fn stream_binlog(options: &BinlogOptions) -> Result<BinlogReport> {
         job CHAR(64) CHARACTER SET ascii NOT NULL, gtid VARCHAR(128) CHARACTER SET ascii NOT NULL,
         PRIMARY KEY(job,gtid)) ENGINE=InnoDB"
     ))?;
+    let receipt_count: u64 = target
+        .exec_first(
+            format!("SELECT COUNT(*) FROM {INTERNAL}.binlog_receipts WHERE job=?"),
+            (&job,),
+        )?
+        .context("target receipt count missing")?;
+    ensure!(
+        receipt_count >= state.transactions
+            && receipt_count <= state.transactions + u64::from(state.pending.is_some()),
+        "target CDC receipts disagree with the local WAL"
+    );
     if let Some((sequence, gtid)) = state.pending.take() {
         apply(&mut target, &mut journal, &binding, &job, sequence, &gtid)?;
         state.applied.include(&gtid)?;
@@ -213,7 +224,7 @@ pub fn stream_binlog(options: &BinlogOptions) -> Result<BinlogReport> {
             .context("purged GTIDs missing")?;
         ensure!(
             subset(&mut source, &purged, &applied)?,
-            "required binlog GTIDs were purged; restore a newer baseline"
+            crate::MysqlStreamError::BinlogHistoryPurged
         );
         let mut stream_connection = connect(&options.source)?;
         stream_connection.query_drop("SET @master_heartbeat_period=5000000000")?;
@@ -222,6 +233,7 @@ pub fn stream_binlog(options: &BinlogOptions) -> Result<BinlogReport> {
                 .with_use_gtid(true)
                 .with_sids(state.applied.sids()),
         )?;
+        let before = state.transactions;
         let outcome = capture(
             &mut stream,
             &mut journal,
@@ -231,6 +243,9 @@ pub fn stream_binlog(options: &BinlogOptions) -> Result<BinlogReport> {
             &mut state,
             goal.as_ref(),
         );
+        if state.transactions != before {
+            retries = 0;
+        }
         match outcome {
             Ok(true) => break,
             Ok(false) if retries < 5 => {
@@ -290,23 +305,12 @@ fn capture(
     while let Some(event) = stream.next() {
         let event = match event {
             Ok(event) => event,
-            Err(mysql::Error::IoError(error))
-                if matches!(
-                    error.kind(),
-                    std::io::ErrorKind::TimedOut
-                        | std::io::ErrorKind::WouldBlock
-                        | std::io::ErrorKind::UnexpectedEof
-                        | std::io::ErrorKind::ConnectionReset
-                        | std::io::ErrorKind::BrokenPipe
-                        | std::io::ErrorKind::ConnectionAborted
-                ) =>
-            {
-                break;
-            }
+            Err(error) if error.is_connectivity_error() => break,
             Err(error) => return Err(error.into()),
         };
         match event.read_data()?.context("unsupported binlog event")? {
             EventData::GtidEvent(event) => {
+                ensure!(event.tag().is_none(), "tagged GTIDs are unsupported");
                 ensure!(
                     active.is_none(),
                     "GTID started before prior transaction ended"
