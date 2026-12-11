@@ -310,6 +310,8 @@ fn capture(
             EventData::QueryEvent(_) | EventData::XidEvent(_) => {
                 let (sequence, gtid) = active.take().context("commit without a GTID")?;
                 journal.commit(&Record::Commit)?;
+                #[cfg(feature = "chaos")]
+                crate::crash_barrier("binlog_after_capture")?;
                 apply(target, journal, binding, job, sequence, &gtid)?;
                 state.applied.include(&gtid)?;
                 state.transactions += 1;
@@ -420,6 +422,8 @@ fn apply(
         )?;
     }
     tx.commit()?;
+    #[cfg(feature = "chaos")]
+    crate::crash_barrier("binlog_after_apply")?;
     journal.commit(&Record::Applied)
 }
 
