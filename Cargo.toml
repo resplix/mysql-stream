@@ -1,0 +1,8 @@
+[workspace]
+resolver = "2"
+members = ["crates/mysql-stream-core", "crates/mysql-stream"]
+
+[workspace.package]
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/resplix/mysql-stream"
