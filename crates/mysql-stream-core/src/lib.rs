@@ -1,9 +1,11 @@
 //! MySQL physical backup transfer, snapshot migration, and binlog recovery.
 
+mod binlog;
 mod database;
 mod journal;
 mod snapshot;
 
+pub use binlog::{BinlogOptions, BinlogReport, stream_binlog};
 pub use database::KeyValue;
 pub use snapshot::{
     MigrationOptions, MigrationReport, ShardDigest, ShardMismatch, ShardRange, SnapshotAnchor,
@@ -102,7 +104,8 @@ fn matching_output(source: &Path, output: &Path) -> Result<Option<BackupIdentity
         Ok(metadata) => ensure!(metadata.is_file(), "archive output is not a regular file"),
     }
     let expected = fingerprint_backup(source)?;
-    verify_backup(output, expected).context("archive output already exists with different contents")?;
+    verify_backup(output, expected)
+        .context("archive output already exists with different contents")?;
     File::open(output)?.sync_all()?;
     #[cfg(unix)]
     if let Some(parent) = output.parent() {
@@ -120,7 +123,10 @@ pub fn fingerprint_backup(path: &Path) -> Result<BackupIdentity> {
 
 /// Verify a saved artifact against its previously recorded identity.
 pub fn verify_backup(path: &Path, expected: BackupIdentity) -> Result<()> {
-    ensure!(fingerprint_backup(path)? == expected, "backup length or BLAKE3 digest differs");
+    ensure!(
+        fingerprint_backup(path)? == expected,
+        "backup length or BLAKE3 digest differs"
+    );
     Ok(())
 }
 
