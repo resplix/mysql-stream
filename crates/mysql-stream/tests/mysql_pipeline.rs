@@ -6,12 +6,13 @@ use std::{
     process::{Child, Command, Stdio},
     sync::mpsc,
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use mysql::{Conn, prelude::Queryable};
 use mysql_stream_core::{
-    SnapshotMode, SnapshotOptions, plan_snapshot, verify_catchup, verify_snapshot,
+    BinlogOptions, MigrationOptions, SnapshotMode, SnapshotOptions, migrate, plan_snapshot,
+    stream_binlog, verify_catchup, verify_snapshot,
 };
 
 const BIN: &str = env!("CARGO_BIN_EXE_mysql-stream");
@@ -124,6 +125,14 @@ fn snapshot_and_cdc_resume_and_verify() {
     let migrated = invoke(&resume);
     assert_eq!(migrated["shards"].as_array().unwrap().len(), 4);
     assert_eq!(invoke(&resume), migrated);
+    let report = migrate(&MigrationOptions {
+        snapshot: options.clone(),
+        target: dst.clone(),
+        state_dir: root.path().into(),
+    })
+    .unwrap();
+    assert_eq!(serde_json::to_value(report).unwrap(), migrated);
+
     assert!(
         verify_snapshot(&options, &dst, Some(&plan.anchor.gtid))
             .unwrap()
@@ -193,6 +202,19 @@ fn snapshot_and_cdc_resume_and_verify() {
     assert_eq!(invoke(&cdc)["applied_gtid"], checkpoint);
     assert_eq!(updated(&mut target), 1);
     assert_eq!(invoke(&cdc)["transactions"], 2);
+    let report = stream_binlog(&BinlogOptions {
+        source: src.clone(),
+        target: dst.clone(),
+        schema: schema.into(),
+        state_dir: root.path().into(),
+        baseline_gtid: None,
+        until_gtid: Some(checkpoint.clone()),
+        server_id: 401,
+    })
+    .unwrap();
+    assert_eq!(report.applied_gtid, checkpoint);
+    assert_eq!(report.transactions, 2);
+
     source.query_drop("SET GLOBAL super_read_only=ON").unwrap();
     assert!(
         verify_catchup(&options, &dst, &checkpoint, root.path())
@@ -202,6 +224,7 @@ fn snapshot_and_cdc_resume_and_verify() {
     );
 
     source.query_drop("SET GLOBAL super_read_only=OFF").unwrap();
+    reconnect(&cdc[..cdc.len() - 2], &mut source, &mut target);
     source
         .query_drop("INSERT INTO migration_fixture.items VALUES ('missing',10,'purged')")
         .unwrap();
@@ -230,6 +253,64 @@ fn snapshot_and_cdc_resume_and_verify() {
         &dst,
         &mut source,
         &mut target,
+    );
+}
+
+fn reconnect(args: &[&str], source: &mut Conn, target: &mut Conn) {
+    fn wait<T>(mut check: impl FnMut() -> Option<T>) -> Option<T> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(result) = check() {
+                return Some(result);
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    fn reader_id(source: &mut Conn) -> Option<u64> {
+        source.query_first("SELECT ID FROM INFORMATION_SCHEMA.PROCESSLIST WHERE COMMAND LIKE 'Binlog Dump%' LIMIT 1").unwrap()
+    }
+
+    let previous = reader_id(source);
+    let mut child = Command::new(BIN)
+        .args(args)
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let result = (|| -> Result<(), String> {
+        wait(|| reader_id(source).filter(|id| Some(*id) != previous))
+            .ok_or_else(|| format!("new binlog reader did not appear after {previous:?}"))?;
+        thread::sleep(Duration::from_secs(6));
+        let first = reader_id(source)
+            .ok_or_else(|| "binlog reader exited during idle heartbeat".to_string())?;
+        source
+            .query_drop(format!("KILL CONNECTION {first}"))
+            .map_err(|error| error.to_string())?;
+        wait(|| reader_id(source).filter(|&id| id != first))
+            .ok_or_else(|| format!("binlog reader did not reconnect after killing {first}"))?;
+        source
+            .query_drop("INSERT INTO migration_fixture.items VALUES ('reconnected',12,'delivered')")
+            .map_err(|error| error.to_string())?;
+        wait(|| {
+            let found: Option<u64> = target
+                .query_first(
+                    "SELECT COUNT(*) FROM migration_fixture.items WHERE group_id='reconnected'",
+                )
+                .unwrap();
+            found.filter(|&count| count == 1)
+        })
+        .ok_or_else(|| "reconnected reader did not deliver the next row".to_string())?;
+        Ok(())
+    })();
+    let child_status = child.try_wait().unwrap();
+    let _ = child.kill();
+    let _ = child.wait();
+    assert!(
+        result.is_ok(),
+        "{result:?}; stream CLI status {child_status:?}"
     );
 }
 
