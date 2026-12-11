@@ -10,7 +10,9 @@ use std::{
 };
 
 use mysql::{Conn, prelude::Queryable};
-use mysql_stream_core::{SnapshotMode, SnapshotOptions, plan_snapshot, verify_snapshot};
+use mysql_stream_core::{
+    SnapshotMode, SnapshotOptions, plan_snapshot, verify_catchup, verify_snapshot,
+};
 
 const BIN: &str = env!("CARGO_BIN_EXE_mysql-stream");
 
@@ -193,7 +195,7 @@ fn snapshot_and_cdc_resume_and_verify() {
     assert_eq!(invoke(&cdc)["transactions"], 2);
     source.query_drop("SET GLOBAL super_read_only=ON").unwrap();
     assert!(
-        verify_snapshot(&options, &dst, Some(&checkpoint))
+        verify_catchup(&options, &dst, &checkpoint, root.path())
             .unwrap()
             .mismatches
             .is_empty()
