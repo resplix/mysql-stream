@@ -57,9 +57,18 @@ Use a unique replication client ID. Omit `--until-gtid` to follow the source con
 
 The source must use GTID mode, row-based binlogging, full row images and metadata, and uncompressed binlog transactions. The core journals a commit before applying its rows, and inserts the GTID receipt in the same target transaction as those rows. It replays a pending commit before reconnecting. A required GTID purged from the source and absent from local state requires a new baseline. The initial decoder stops at tagged GTIDs, DDL or other unsupported statements, partial row images, and ambiguous keyless updates or deletes. [MySQL GTID auto-positioning](https://dev.mysql.com/doc/refman/8.4/en/replication-gtids-auto-positioning.html).
 
-## Tests
+## Live cutover
+
+1. Start `migrate --snapshot-mode live` with a new state directory and keep target application writes paused. Retain the migration report's source GTID anchor.
+2. Run `binlog-stream` with the same state directory. To catch up in stages, record `SELECT @@GLOBAL.gtid_executed` on the source and pass the result to `--until-gtid`.
+3. Pause source application writes and replication appliers, then record the final source GTID set. Run `binlog-stream --until-gtid "$GTID_SET"` and `verify --at-gtid "$GTID_SET" --state-dir "$STATE_DIR"`. Use the same source, target, and schema throughout. Switch traffic only after verification reports zero mismatches.
+4. If the live snapshot fails before completion, restart with a fresh state directory and empty prepared target tables. If catch-up fails because required GTIDs were purged and the journal lacks them, take a new baseline and restart catch-up from that baseline. Keep the failed job's state for diagnosis.
+
+## Tests and release
 
 `cargo test --workspace --locked` runs local Rust tests. `make e2e` requires Docker and Python 3, then restores a cold backup and runs snapshot and binlog crash recovery against disposable instances.
+
+GitHub Actions runs Rust checks, packaged builds, physical restore, crash recovery, and live cutover on pull requests, pushes to `main`, and release tags. Manual dispatch runs the same jobs for verification. A pushed tag matching both Cargo versions, such as `v0.1.0`, publishes both crates using `CARGO_REGISTRY_TOKEN` after both jobs pass and creates a GitHub release. The workflow marks v0 and SemVer prerelease tags as GitHub prereleases.
 
 ## License
 
