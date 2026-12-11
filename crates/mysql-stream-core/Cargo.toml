@@ -12,7 +12,7 @@ chaos = []
 [dependencies]
 anyhow = "1"
 blake3 = "1"
-resplix-backup-relay = "=0.1.0"
+resplix-backup-relay = "=0.2.0"
 hex = "0.4"
 mysql = { version = "28", default-features = false, features = ["minimal-rust", "binlog", "rustls-tls-ring"] }
 mysql_common = { version = "0.37", default-features = false }
