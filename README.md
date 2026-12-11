@@ -17,7 +17,7 @@ target/debug/mysql-stream backup-transfer --mode relay --source /snapshots/mysql
   --output /restore/relayed-mysql.tar
 ```
 
-Archive mode publishes the verified backup file after transfer. Relay mode writes into a private restore file while the shared relay bounds both WAL spools. Rerun the same command with the same immutable source and job paths after an interruption. The restore area must have room for the completed data. These commands cover the physical backup stage. The GTID and binlog design below describes later work.
+Archive mode publishes the verified backup file after transfer. Relay mode writes into a private restore file while the shared relay bounds both WAL spools. Rerun the same command with the same immutable source and job paths after an interruption. The restore area must have room for the completed data. Archive publication requires hard-link support on the target filesystem. Adjust the spool limits with `--relay-max-bytes` and `--destination-max-bytes`, and the free-space reserve with `--minimum-free-bytes`. These commands cover the physical backup stage. The GTID and binlog design below describes later work.
 
 Run `bash test/test-physical.sh` after building to verify both modes and restore the cold backup in disposable MySQL 8.4 containers.
 
