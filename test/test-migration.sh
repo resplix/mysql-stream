@@ -23,4 +23,4 @@ for server_id in 5101 5102; do
 done
 export MYSQL_TEST_SOURCE="mysql://root:$password@$(docker port "${containers[0]}" 3306/tcp)"
 export MYSQL_TEST_TARGET="mysql://root:$password@$(docker port "${containers[1]}" 3306/tcp)"
-cargo test --locked -p mysql-stream --features chaos --test mysql_pipeline -- --ignored --nocapture
+cargo test --locked -p mysql-stream --features chaos --test mysql_pipeline -- --ignored --nocapture --test-threads=1

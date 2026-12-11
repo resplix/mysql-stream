@@ -2,7 +2,6 @@
 
 use std::{
     io::{BufRead, BufReader, Write},
-    path::Path,
     process::{Child, Command, Stdio},
     sync::mpsc,
     thread,
@@ -246,14 +245,6 @@ fn snapshot_and_cdc_resume_and_verify() {
     *purged.last_mut().unwrap() = &current;
     let out = Command::new(BIN).args(purged).output().unwrap();
     assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("purged"));
-
-    live_snapshot(
-        &root.path().join("live"),
-        &src,
-        &dst,
-        &mut source,
-        &mut target,
-    );
 }
 
 fn reconnect(args: &[&str], source: &mut Conn, target: &mut Conn) {
@@ -314,19 +305,26 @@ fn reconnect(args: &[&str], source: &mut Conn, target: &mut Conn) {
     );
 }
 
-fn live_snapshot(state: &Path, src: &str, dst: &str, source: &mut Conn, target: &mut Conn) {
-    fixture(source, "live_fixture");
-    fixture(target, "live_fixture");
+#[test]
+#[ignore = "requires the two disposable MySQL instances from test/test-migration.sh"]
+fn live_snapshot_cutover() {
+    let root = tempfile::tempdir().unwrap();
+    let src = std::env::var("MYSQL_TEST_SOURCE").unwrap();
+    let dst = std::env::var("MYSQL_TEST_TARGET").unwrap();
+    let mut source = Conn::new(src.as_str()).unwrap();
+    let mut target = Conn::new(dst.as_str()).unwrap();
+    fixture(&mut source, "live_fixture");
+    fixture(&mut target, "live_fixture");
     source
         .query_drop("INSERT INTO live_fixture.items VALUES ('a',1,'before'),('z',100,'before')")
         .unwrap();
-    let state = state.to_str().unwrap();
+    let state = root.path().to_str().unwrap();
     let args = [
         "migrate",
         "--source",
-        src,
+        &src,
         "--target",
-        dst,
+        &dst,
         "--schema",
         "live_fixture",
         "--state-dir",
@@ -339,6 +337,7 @@ fn live_snapshot(state: &Path, src: &str, dst: &str, source: &mut Conn, target: 
         "2",
     ];
     let mut child = barrier(&args, "live_snapshot_open");
+    let baseline = gtid(&mut source);
     source
         .query_drop("UPDATE live_fixture.items SET value_='after'")
         .unwrap();
@@ -353,4 +352,57 @@ fn live_snapshot(state: &Path, src: &str, dst: &str, source: &mut Conn, target: 
         .query("SELECT value_ FROM live_fixture.items ORDER BY group_id")
         .unwrap();
     assert_eq!(rows, ["before", "before"]);
+
+    let first_checkpoint = gtid(&mut source);
+    assert_ne!(baseline, first_checkpoint);
+    let mut cdc = [
+        "binlog-stream",
+        "--source",
+        &src,
+        "--target",
+        &dst,
+        "--schema",
+        "live_fixture",
+        "--state-dir",
+        state,
+        "--server-id",
+        "402",
+        "--until-gtid",
+        &first_checkpoint,
+    ];
+    let caught_up = invoke(&cdc);
+    assert_eq!(caught_up["applied_gtid"], first_checkpoint);
+    assert_eq!(caught_up["transactions"], 1);
+
+    source
+        .query_drop("INSERT INTO live_fixture.items VALUES ('late',42,'before-cutover')")
+        .unwrap();
+    source.query_drop("SET GLOBAL super_read_only=ON").unwrap();
+    let cutover = gtid(&mut source);
+    assert_ne!(cutover, first_checkpoint);
+    *cdc.last_mut().unwrap() = &cutover;
+    let caught_up = invoke(&cdc);
+    assert_eq!(caught_up["applied_gtid"], cutover);
+    assert_eq!(caught_up["transactions"], 2);
+
+    let verified = invoke(&[
+        "verify",
+        "--source",
+        &src,
+        "--target",
+        &dst,
+        "--schema",
+        "live_fixture",
+        "--state-dir",
+        state,
+        "--at-gtid",
+        &cutover,
+    ]);
+    assert_eq!(verified["anchor"]["gtid"], cutover);
+    assert_eq!(verified["mismatches"], serde_json::json!([]));
+    let values: Vec<String> = target
+        .query("SELECT value_ FROM live_fixture.items ORDER BY group_id")
+        .unwrap();
+    assert_eq!(values, ["after", "before-cutover", "after"]);
+    source.query_drop("SET GLOBAL super_read_only=OFF").unwrap();
 }
