@@ -164,6 +164,17 @@ pub(crate) fn tables(conn: &mut Conn, schema: &str) -> Result<Vec<Table>> {
     Ok(result)
 }
 
+pub(crate) fn durable_target(conn: &mut Conn) -> Result<()> {
+    let (flush, binlog, sync): (u64, u8, u64) = conn.query_first(
+        "SELECT @@GLOBAL.innodb_flush_log_at_trx_commit, @@GLOBAL.log_bin, @@GLOBAL.sync_binlog",
+    )?.context("target durability settings missing")?;
+    ensure!(
+        flush == 1 && (binlog == 0 || sync == 1),
+        "target requires innodb_flush_log_at_trx_commit=1 and sync_binlog=1 when binary logging is enabled"
+    );
+    Ok(())
+}
+
 pub(crate) fn target_matches(conn: &mut Conn, schema: &str, source: &[Table]) -> Result<()> {
     ensure!(
         tables(conn, schema)? == source,

@@ -14,8 +14,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     database::{
-        Hash, INTERNAL, KeyValue, Merkle, Table, connect, identity, placeholders, qualified,
-        tables, target_matches,
+        Hash, INTERNAL, KeyValue, Merkle, Table, connect, durable_target, identity, placeholders,
+        qualified, tables, target_matches,
     },
     journal::Journal,
 };
@@ -289,6 +289,7 @@ pub fn migrate(options: &MigrationOptions) -> Result<MigrationReport> {
     let saved = read_saved(&journal)?;
     let mut control = connect(&options.target)?;
     lock_target(&mut control, &snapshot_options.schema)?;
+    durable_target(&mut control)?;
     let (target_uuid, _) = identity(&mut control)?;
 
     if let Some((plan, target, _)) = &saved.start {
@@ -666,6 +667,25 @@ pub fn verify_snapshot(
     target: &str,
     at_gtid: Option<&str>,
 ) -> Result<VerificationReport> {
+    verify_at(source, target, at_gtid, None)
+}
+
+/// Compare source and target at the exact GTID set recorded by local CDC.
+pub fn verify_catchup(
+    source: &SnapshotOptions,
+    target: &str,
+    at_gtid: &str,
+    state: &Path,
+) -> Result<VerificationReport> {
+    verify_at(source, target, Some(at_gtid), Some(state))
+}
+
+fn verify_at(
+    source: &SnapshotOptions,
+    target: &str,
+    at_gtid: Option<&str>,
+    state: Option<&Path>,
+) -> Result<VerificationReport> {
     let mut snapshot = Snapshot::begin(source, 1)?;
     if let Some(gtid) = at_gtid {
         let same: Option<u8> = snapshot.readers[0].exec_first(
@@ -680,6 +700,14 @@ pub fn verify_snapshot(
     let plan = build_plan(source, snapshot.anchor, &mut snapshot.readers[0])?;
     let mut target = connect(target)?;
     lock_target(&mut target, &plan.schema)?;
+    if let Some(state) = state {
+        crate::binlog::verify_checkpoint(
+            state,
+            &plan.schema,
+            &identity(&mut target)?.0,
+            &plan.anchor.gtid,
+        )?;
+    }
     target_matches(&mut target, &plan.schema, &plan.tables)?;
     begin_read(&mut target)?;
 

@@ -5,7 +5,7 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use mysql_stream_core::{
     BackupIdentity, BinlogOptions, MigrationOptions, RelayConfig, SnapshotMode, SnapshotOptions,
     TransferMode, fingerprint_backup, migrate, plan_snapshot, stream_binlog, transfer_backup,
-    verify_backup, verify_snapshot,
+    verify_backup, verify_catchup, verify_snapshot,
 };
 
 #[derive(Parser)]
@@ -74,6 +74,9 @@ enum Command {
         target: String,
         #[arg(long)]
         at_gtid: Option<String>,
+        /// CDC state used to verify the target's applied position
+        #[arg(long, requires = "at_gtid")]
+        state_dir: Option<PathBuf>,
     },
     /// Apply row-based binlog transactions after a verified snapshot.
     BinlogStream {
@@ -218,8 +221,13 @@ fn main() -> Result<()> {
             snapshot,
             target,
             at_gtid,
+            state_dir,
         } => {
-            let report = verify_snapshot(&snapshot.into(), &target, at_gtid.as_deref())?;
+            let snapshot = snapshot.into();
+            let report = match (at_gtid.as_deref(), state_dir.as_deref()) {
+                (Some(gtid), Some(state)) => verify_catchup(&snapshot, &target, gtid, state)?,
+                _ => verify_snapshot(&snapshot, &target, at_gtid.as_deref())?,
+            };
             let verified = report.mismatches.is_empty();
             print_report(report)?;
             ensure!(verified, "source and target ranges differ");

@@ -10,7 +10,7 @@ pub use database::KeyValue;
 pub use snapshot::{
     MigrationOptions, MigrationReport, ShardDigest, ShardMismatch, ShardRange, SnapshotAnchor,
     SnapshotMode, SnapshotOptions, SnapshotPlan, VerificationReport, migrate, plan_snapshot,
-    verify_snapshot,
+    verify_catchup, verify_snapshot,
 };
 
 use std::{
@@ -148,7 +148,11 @@ pub(crate) fn crash_barrier(phase: &str) -> anyhow::Result<()> {
         writeln!(out, "barrier={phase}")?;
         out.flush()?;
         drop(out);
-        io::stdin().read_line(&mut String::new())?;
+        let mut line = String::new();
+        io::stdin().read_line(&mut line)?;
+        if phase == "live_snapshot_open" && line.trim() == "continue" {
+            return Ok(());
+        }
         anyhow::bail!("crash barrier was released without a process kill");
     }
     Ok(())

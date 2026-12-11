@@ -14,8 +14,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     database::{
-        INTERNAL, KeyValue, Table, connect, identity, qualified, quote, tables, target_matches,
-        validate_schema,
+        INTERNAL, KeyValue, Table, connect, durable_target, identity, qualified, quote, tables,
+        target_matches, validate_schema,
     },
     journal::Journal,
     snapshot::{completed_baseline, lock_target},
@@ -121,6 +121,7 @@ pub fn stream_binlog(options: &BinlogOptions) -> Result<BinlogReport> {
     let mut source = connect(&options.source)?;
     let mut target = connect(&options.target)?;
     lock_target(&mut target, &options.schema)?;
+    durable_target(&mut target)?;
     let (source_uuid, source_executed) = identity(&mut source)?;
     let (target_uuid, target_executed) = identity(&mut target)?;
     ensure!(
@@ -214,7 +215,9 @@ pub fn stream_binlog(options: &BinlogOptions) -> Result<BinlogReport> {
             subset(&mut source, &purged, &applied)?,
             "required binlog GTIDs were purged; restore a newer baseline"
         );
-        let mut stream = connect(&options.source)?.get_binlog_stream(
+        let mut stream_connection = connect(&options.source)?;
+        stream_connection.query_drop("SET @master_heartbeat_period=5000000000")?;
+        let mut stream = stream_connection.get_binlog_stream(
             BinlogRequest::new(options.server_id)
                 .with_use_gtid(true)
                 .with_sids(state.applied.sids()),
@@ -246,6 +249,27 @@ pub fn stream_binlog(options: &BinlogOptions) -> Result<BinlogReport> {
         applied_gtid: state.applied.to_string(),
         transactions: state.transactions,
     })
+}
+
+pub(crate) fn verify_checkpoint(
+    state: &std::path::Path,
+    schema: &str,
+    target_uuid: &str,
+    gtid: &str,
+) -> Result<()> {
+    let mut journal = Journal::open(&state.join("binlog"))?;
+    let recovered = recover(&mut journal)?;
+    let job = recovered
+        .job
+        .context("no CDC checkpoint in this state directory")?;
+    ensure!(
+        job.schema == schema
+            && job.target == target_uuid
+            && recovered.pending.is_none()
+            && recovered.applied.0 == GtidSet::parse(gtid)?.0,
+        "target CDC checkpoint does not match the requested source GTID boundary"
+    );
+    Ok(())
 }
 
 fn subset(conn: &mut Conn, left: &str, right: &str) -> Result<bool> {
