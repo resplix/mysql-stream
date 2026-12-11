@@ -5,12 +5,11 @@ mod database;
 mod journal;
 mod snapshot;
 
-pub use binlog::{BinlogOptions, BinlogReport, stream_binlog};
+pub use binlog::{BinlogOptions, BinlogReport};
 pub use database::KeyValue;
 pub use snapshot::{
     MigrationOptions, MigrationReport, ShardDigest, ShardMismatch, ShardRange, SnapshotAnchor,
-    SnapshotMode, SnapshotOptions, SnapshotPlan, VerificationReport, migrate, plan_snapshot,
-    verify_catchup, verify_snapshot,
+    SnapshotMode, SnapshotOptions, SnapshotPlan, VerificationReport,
 };
 
 use std::{
@@ -22,6 +21,83 @@ use std::{
 use anyhow::{Context, Result, ensure};
 pub use resplix_backup_relay::{BackupIdentity, Config as RelayConfig};
 use resplix_backup_relay::{RestoreFile, relay_backup};
+
+/// Recoverable workflow conditions and underlying database, WAL, or I/O errors.
+#[derive(Debug)]
+pub enum MysqlStreamError {
+    BackupMismatch,
+    LiveSnapshotLost,
+    BinlogHistoryPurged,
+    Operation(anyhow::Error),
+}
+
+impl std::fmt::Display for MysqlStreamError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::BackupMismatch => write!(f, "backup length or BLAKE3 digest differs"),
+            Self::LiveSnapshotLost => write!(
+                f,
+                "live read views were lost; start a fresh job with empty target tables and a new state directory"
+            ),
+            Self::BinlogHistoryPurged => write!(
+                f,
+                "required binlog GTIDs were purged; restore a newer baseline"
+            ),
+            Self::Operation(error) => write!(f, "{error:#}"),
+        }
+    }
+}
+
+impl std::error::Error for MysqlStreamError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Operation(error) => Some(error.as_ref()),
+            _ => None,
+        }
+    }
+}
+
+impl From<anyhow::Error> for MysqlStreamError {
+    fn from(error: anyhow::Error) -> Self {
+        error.downcast::<Self>().unwrap_or_else(Self::Operation)
+    }
+}
+
+pub type CoreResult<T> = std::result::Result<T, MysqlStreamError>;
+
+/// Plan ordered, nonoverlapping ranges from one consistent source snapshot.
+pub fn plan_snapshot(options: &SnapshotOptions) -> CoreResult<SnapshotPlan> {
+    Ok(snapshot::plan_snapshot(options)?)
+}
+
+/// Copy a baseline and recover committed target batches from their receipts.
+pub fn migrate(options: &MigrationOptions) -> CoreResult<MigrationReport> {
+    Ok(snapshot::migrate(options)?)
+}
+
+/// Compare source and target ranges while the target is held at the source boundary.
+pub fn verify_snapshot(
+    source: &SnapshotOptions,
+    target: &str,
+    at_gtid: Option<&str>,
+) -> CoreResult<VerificationReport> {
+    Ok(snapshot::verify_snapshot(source, target, at_gtid)?)
+}
+
+/// Compare a source snapshot with a target checked against the local CDC checkpoint.
+pub fn verify_catchup(
+    source: &SnapshotOptions,
+    target: &str,
+    at_gtid: &str,
+    state: &Path,
+) -> CoreResult<VerificationReport> {
+    Ok(snapshot::verify_catchup(source, target, at_gtid, state)?)
+}
+
+/// Capture and apply complete row-based transactions in GTID order.
+pub fn stream_binlog(options: &BinlogOptions) -> CoreResult<BinlogReport> {
+    Ok(binlog::stream_binlog(options)?)
+}
 
 pub enum TransferMode {
     Archive,
@@ -115,18 +191,20 @@ fn matching_output(source: &Path, output: &Path) -> Result<Option<BackupIdentity
 }
 
 /// Compute the length and BLAKE3 identity of a completed backup artifact.
-pub fn fingerprint_backup(path: &Path) -> Result<BackupIdentity> {
-    let input = File::open(path)?;
-    ensure!(input.metadata()?.is_file(), "backup must be a regular file");
-    Ok(fingerprint(input)?)
+pub fn fingerprint_backup(path: &Path) -> CoreResult<BackupIdentity> {
+    (|| -> Result<_> {
+        let input = File::open(path)?;
+        ensure!(input.metadata()?.is_file(), "backup must be a regular file");
+        Ok(fingerprint(input)?)
+    })()
+    .map_err(MysqlStreamError::from)
 }
 
 /// Verify a saved artifact against its previously recorded identity.
-pub fn verify_backup(path: &Path, expected: BackupIdentity) -> Result<()> {
-    ensure!(
-        fingerprint_backup(path)? == expected,
-        "backup length or BLAKE3 digest differs"
-    );
+pub fn verify_backup(path: &Path, expected: BackupIdentity) -> CoreResult<()> {
+    if fingerprint_backup(path)? != expected {
+        return Err(MysqlStreamError::BackupMismatch);
+    }
     Ok(())
 }
 
@@ -156,4 +234,23 @@ pub(crate) fn crash_barrier(phase: &str) -> anyhow::Result<()> {
         anyhow::bail!("crash barrier was released without a process kill");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_same_length_backup_corruption() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("backup.tar");
+        fs::write(&path, b"backup").unwrap();
+        let identity = fingerprint_backup(&path).unwrap();
+        verify_backup(&path, identity).unwrap();
+        fs::write(&path, b"Backup").unwrap();
+        assert!(matches!(
+            verify_backup(&path, identity),
+            Err(MysqlStreamError::BackupMismatch)
+        ));
+    }
 }
