@@ -3,7 +3,7 @@ use std::{
     io::Write,
 };
 
-use resplix_backup_relay::{BackupFile, Config as RelayConfig, RestoreFile, relay_backup};
+use resplix_backup_relay::{Config as RelayConfig, RestoreFile, relay_backup};
 use tempfile::tempdir;
 use wal_rs::{AppendOutcome, Writer, WriterOptions};
 
@@ -65,9 +65,9 @@ fn binlog_wal_repairs_torn_tail_and_resumes_relay() -> Result<(), Box<dyn std::e
     };
 
     let mut sink = RestoreFile::open(&out)?;
-    let first = relay_backup(&BackupFile(&src), &relay_dir, &dst_dir, cfg, &mut sink)?;
+    let first = relay_backup(&src, &relay_dir, &dst_dir, cfg, &mut sink)?;
     let mut sink2 = RestoreFile::open(&out)?;
-    let second = relay_backup(&BackupFile(&src), &relay_dir, &dst_dir, cfg, &mut sink2)?;
+    let second = relay_backup(&src, &relay_dir, &dst_dir, cfg, &mut sink2)?;
     assert_eq!(first, second);
     assert_eq!(fs::read(&src)?, fs::read(&out)?);
     Ok(())
