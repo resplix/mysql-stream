@@ -1,6 +1,14 @@
 # mysql-stream
 
-Rust library and CLI for MySQL 8.4 physical backup transfer, concurrent InnoDB snapshot migration, GTID catch-up, and range verification.
+[![Resplix Engine](https://img.shields.io/badge/Resplix-Ecosystem-0A84FF?style=flat-square&logo=data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0id2hpdGUiPjxwYXRoIGQ9Ik0xMiAyTDIgN3YxMGwxMCA1IDEwLTVWN0wxMiAybTggMTQuNWwtOCA0LTgtNHYtOC41bDgtNCA4IDR2OC41eiIvPjwvc3ZnPg==)](https://resplix.com)
+[![MySQL Sibling: mysql-stream](https://img.shields.io/badge/MySQL-mysql--stream-4479A1?style=flat-square&logo=mysql&logoColor=white)](https://github.com/resplix/mysql-stream)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://opensource.org/licenses/MIT)
+[![Built with Rust](https://img.shields.io/badge/Built%20with-Rust-orange?style=flat-square&logo=rust&logoColor=white)](https://www.rust-lang.org)
+
+> Verifiable Change Data Capture and physical backup relay for MySQL 8.4 — physical backup transfer with bounded WAL spools, concurrent InnoDB snapshot migration, GTID catch-up, and Merkle range verification. Built in Rust.
+
+> **Part of the [Resplix](https://resplix.com) verifiable data ecosystem.**  
+> Moving data across MySQL? Use `mysql-stream`. Moving data across PostgreSQL, MongoDB, or Cassandra? Check out [`pg-stream`](https://github.com/resplix/pg-stream), [`mongo-stream`](https://github.com/resplix/mongo-stream), or [`cassandra-stream`](https://github.com/resplix/cassandra-stream).
 
 ## Build and run
 
@@ -14,7 +22,7 @@ make verify
 make binlog-stream
 ```
 
-The Make targets use two disposable MySQL 8.4 instances on loopback. The dataset target prepares the schema in both and seeds only the source. `make db-reset` removes the development containers and their data volumes. Use a new state directory for a new migration.
+The Make targets use two disposable MySQL 8.4 instances on loopback. `make dataset` prepares `stream_demo.resplix_orders` on the source using `mysql-stream seed --size 16MB --workers 4 --reset` (supporting `--size`, `--profile ledger|wide|skewed`, and `chaos-cdc` live mutations). `make db-reset` removes the development containers and their data volumes. Use a new spool/state directory for a new migration.
 
 The CLI delegates to `mysql-stream-core`. Its public operations are `fingerprint_backup`, `verify_backup`, `transfer_backup`, `plan_snapshot`, `migrate`, `stream_binlog`, `verify_snapshot`, and `verify_catchup`. The library uses the Rust MySQL driver for SQL and binlog I/O. MySQL shell commands in the tests provide fixtures and independently check physical restores.
 
@@ -23,18 +31,18 @@ The CLI delegates to `mysql-stream-core`. Its public operations are `fingerprint
 Transfer an immutable archive from a cleanly stopped MySQL instance. Include all required data, redo, and configuration files, and restore into a compatible stopped instance. [MySQL InnoDB backup documentation](https://dev.mysql.com/doc/refman/8.4/en/innodb-backup.html).
 
 ```sh
-mysql-stream backup-transfer --source /snapshots/mysql.tar \\
-  --state-dir ./archive-state --output /restore/mysql.tar
+mysql-stream transfer --source /snapshots/mysql.tar \
+  --spool-dir ./archive-spool --output /restore/mysql.tar
 
-mysql-stream backup-transfer --mode relay --source /snapshots/mysql.tar \\
-  --state-dir ./relay-state --destination-state-dir /restore/state \\
+mysql-stream transfer --mode relay --source /snapshots/mysql.tar \
+  --spool-dir ./relay-spool --dest-spool-dir /restore/dest-spool \
   --output /restore/relayed-mysql.tar
 
-mysql-stream verify-backup --source /snapshots/mysql.tar
-mysql-stream verify-backup --source /restore/mysql.tar --bytes "$SIZE" --blake3 "$DIGEST"
+mysql-stream verify --source /snapshots/mysql.tar
+mysql-stream verify --source /restore/mysql.tar --bytes "$SIZE" --blake3 "$DIGEST"
 ```
 
-Archive mode publishes a verified artifact using a hard link in the output filesystem. Relay mode writes into a private restore file while bounded WAL spools track progress. Keep the source and job paths unchanged on restart. Use `--relay-max-bytes`, `--destination-max-bytes`, and `--minimum-free-bytes` to tune storage. Use the restore file after verification succeeds. Physical backup creation and database activation follow the deployment’s own procedures.
+Archive mode publishes a verified artifact using a hard link in the output filesystem. Relay mode writes into a private restore file (or streams verified chunks to stdout from a fresh checkpoint via `--output -` using `RestoreReader`) while bounded WAL spools track progress. Keep the source and job paths unchanged on restart. Use `--spool-max-bytes`, `--dest-spool-max-bytes`, and `--min-free-bytes` to tune storage (legacy aliases `backup-transfer`, `verify-backup`, `binlog-stream`, `--state-dir`, `--destination-state-dir`, `--relay-max-bytes`, `--destination-max-bytes`, and `--minimum-free-bytes` remain supported). Use the restore file after verification succeeds. Physical backup creation and database activation follow the deployment’s own procedures.
 
 ## Snapshot migration and verification
 
@@ -66,7 +74,7 @@ The source must use GTID mode, row-based binlogging, full row images and metadat
 
 ## Tests and release
 
-`cargo test --workspace --locked` runs local Rust tests. `make e2e` requires Docker and Python 3, then restores a cold backup and runs snapshot and binlog crash recovery against disposable instances.
+`cargo test --workspace --locked` runs local Rust tests. `make e2e` requires Docker and Python 3, then restores a cold backup and runs snapshot and binlog crash recovery against disposable instances. `make test-fault` runs `fault-harness` midstream proxy latency/outage and `SIGKILL` resumption against a live InnoDB migration.
 
 GitHub Actions runs Rust checks, packaged builds, physical restore, crash recovery, and live cutover on pull requests, pushes to `main`, and release tags. Manual dispatch runs the same jobs for verification. A pushed tag matching both Cargo versions, such as `v0.1.0`, publishes both crates using `CARGO_REGISTRY_TOKEN` after both jobs pass and creates a GitHub release. The workflow marks v0 and SemVer prerelease tags as GitHub prereleases.
 
