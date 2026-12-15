@@ -118,7 +118,7 @@ enum Command {
         #[arg(long = "spool-dir", alias = "state-dir")]
         state_dir: PathBuf,
     },
-    /// Seed the embedded deterministic chaotic InnoDB ledger dataset (no external SQL scripts).
+    /// Seed the embedded deterministic chaotic InnoDB ledger dataset in parallel batches.
     Seed {
         #[arg(long)]
         target: String,
@@ -128,6 +128,15 @@ enum Command {
         seed: u64,
         #[arg(long, default_value_t = 500)]
         rows: usize,
+        #[arg(
+            long,
+            help = "Target dataset size (e.g. 16MB, 1GiB, 20GB); overrides --rows"
+        )]
+        size: Option<String>,
+        #[arg(long, default_value = "ledger", help = "Shape profile: ledger|wide|skewed")]
+        profile: String,
+        #[arg(long, default_value_t = 4, help = "Concurrent MySQL batch writer connections")]
+        workers: usize,
         #[arg(long)]
         reset: bool,
     },
@@ -340,10 +349,34 @@ fn main() -> Result<()> {
             schema,
             seed,
             rows,
+            size,
+            profile,
+            workers,
             reset,
         } => {
-            let inserted = dataset::seed_orders(&target, &schema, seed, rows, reset)?;
-            println!("seeded_rows={inserted}");
+            let profile: dataset::DatasetProfile = profile.parse()?;
+            let seed_target = match size {
+                Some(ref raw) => dataset::SeedTarget::Bytes(dataset::parse_byte_size(raw)?),
+                None => dataset::SeedTarget::Rows(rows),
+            };
+            let stats = dataset::seed_orders_batched(
+                &target,
+                &schema,
+                seed,
+                seed_target,
+                workers,
+                reset,
+                profile,
+            )?;
+            let mb_s = if stats.elapsed_secs > 0.0 {
+                (stats.approx_bytes as f64 / 1_000_000.0) / stats.elapsed_secs
+            } else {
+                0.0
+            };
+            println!(
+                "seeded_rows={} approx_bytes={} elapsed_secs={:.2} throughput_mb_s={:.2}",
+                stats.rows_inserted, stats.approx_bytes, stats.elapsed_secs, mb_s
+            );
         }
         Command::ChaosCdc {
             source,

@@ -1,4 +1,4 @@
-.PHONY: db-start dataset plan migrate verify binlog-stream db-reset e2e
+.PHONY: db-start dataset plan migrate verify binlog-stream db-reset e2e test-fault
 
 MYSQL_SOURCE_PORT ?= 33306
 MYSQL_TARGET_PORT ?= 33307
@@ -15,10 +15,11 @@ export MYSQL_SOURCE_PORT MYSQL_TARGET_PORT MYSQL_SOURCE MYSQL_TARGET SCHEMA STAT
 db-start:
 	$(COMPOSE) up -d --wait
 
+SEED_SIZE ?= 16MB
+SEED_PROFILE ?= ledger
+
 dataset:
-	$(COMPOSE) exec -T source sh -c 'MYSQL_PWD="$$MYSQL_ROOT_PASSWORD" mysql -uroot' < test/schema.sql
-	$(COMPOSE) exec -T target sh -c 'MYSQL_PWD="$$MYSQL_ROOT_PASSWORD" mysql -uroot' < test/schema.sql
-	printf '%s\n' "INSERT IGNORE INTO stream_demo.items VALUES (1,'sample');" | $(COMPOSE) exec -T source sh -c 'MYSQL_PWD="$$MYSQL_ROOT_PASSWORD" mysql -uroot'
+	$(MYSQL_STREAM) seed --target "$$MYSQL_SOURCE" --schema "$$SCHEMA" --size "$(SEED_SIZE)" --profile "$(SEED_PROFILE)" --workers 4 --reset
 
 plan:
 	$(MYSQL_STREAM) plan --source "$$MYSQL_SOURCE" --schema "$$SCHEMA" --snapshot-mode "$$SNAPSHOT_MODE"
@@ -39,3 +40,7 @@ e2e:
 	cargo build --locked
 	bash test/test-physical.sh
 	bash test/test-migration.sh
+
+test-fault:
+	cargo build --locked -p mysql-stream --example mysql_fault_proxy --bin mysql-stream
+	python3 test/test-fault-resume.py
