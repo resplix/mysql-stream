@@ -182,7 +182,9 @@ def main() -> int:
             ],
             check=True,
         )
-        send_proxy(proxy, "quit")
+        proxy.stdin.write("quit\n")
+        proxy.stdin.flush()
+        proxy.wait(timeout=5)
         print("Verified MySQL midstream fault-harness interception, SIGKILL resumption, and parity.")
         return 0
     finally:
