@@ -117,6 +117,10 @@ pub fn stream_binlog(options: &BinlogOptions) -> Result<BinlogReport> {
         "a unique nonzero binlog server ID is required"
     );
     let mut journal = Journal::open(&options.state_dir.join("binlog"))?;
+    match wal_rs::sentinel::ShutdownSignals::install() {
+        Ok(signals) => journal.watch_shutdown(signals),
+        Err(error) => eprintln!("mysql-stream: shutdown signal handler unavailable: {error}"),
+    }
     let mut state = recover(&mut journal)?;
     let mut source = connect(&options.source)?;
     let mut target = connect(&options.target)?;
@@ -310,6 +314,13 @@ fn capture(
 ) -> Result<bool> {
     let mut active = None;
     while let Some(event) = stream.next() {
+        if let Some(signal) = journal.shutdown_requested() {
+            if active.take().is_some() {
+                journal.commit(&Record::Abandon)?;
+            }
+            eprintln!("mysql-stream: shutdown requested ({signal:?}); stopping binlog capture");
+            return Ok(true);
+        }
         let event = match event {
             Ok(event) => event,
             Err(mysql::Error::MySqlError(error)) if matches!(error.code, 1053 | 1317 | 1927) => {

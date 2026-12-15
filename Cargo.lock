@@ -933,6 +933,7 @@ checksum = "6685fc439aa5baadf211b6f4a3a03f2c2db9e4416ee49fbbf6f2d47246d45419"
 dependencies = [
  "crc32c",
  "libc",
+ "resplix-sentinel-io",
  "tempfile",
  "thiserror 1.0.69",
  "windows-sys 0.61.2",

@@ -4,8 +4,8 @@ use anyhow::{Context, Result, ensure};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use mysql_stream_core::{
     BackupIdentity, BinlogOptions, MigrationOptions, RelayConfig, SnapshotMode, SnapshotOptions,
-    TransferMode, fingerprint_backup, migrate, plan_snapshot, stream_binlog, transfer_backup,
-    verify_backup, verify_catchup, verify_snapshot,
+    TransferMode, dataset, fingerprint_backup, migrate, plan_snapshot, stream_backup_to_stdout,
+    stream_binlog, transfer_backup, verify_backup, verify_catchup, verify_snapshot,
 };
 
 #[derive(Parser)]
@@ -17,33 +17,85 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Transfer an immutable physical MySQL backup archive.
-    BackupTransfer {
+    /// Transfer an immutable physical MySQL backup archive in archive or bounded relay mode.
+    /// Use `--output -` in relay mode to stream verified bytes from `RestoreReader` (`io::Read`) to stdout.
+    #[command(alias = "backup-transfer")]
+    Transfer {
         /// Completed archive from a cleanly stopped MySQL server
         #[arg(long)]
         source: PathBuf,
-        /// Durable transfer state
-        #[arg(long)]
+        /// Durable transfer spool directory
+        #[arg(long = "spool-dir", alias = "state-dir")]
         state_dir: PathBuf,
-        /// Verified archive or private restore file
+        /// Verified archive or private restore file (`-` in relay mode streams via `RestoreReader` to stdout)
         #[arg(long)]
         output: PathBuf,
         #[arg(long, value_enum, default_value = "archive")]
         mode: Mode,
         /// Destination spool for relay mode
-        #[arg(long, required_if_eq("mode", "relay"))]
+        #[arg(long = "dest-spool-dir", alias = "destination-state-dir", required_if_eq("mode", "relay"))]
         destination_state_dir: Option<PathBuf>,
-        /// Encoded byte limit for the source-side WAL spool
+        /// Chunk payload size in bytes for bounded relay mode
         #[arg(long)]
+        chunk_bytes: Option<u32>,
+        /// Encoded byte limit for the source-side WAL spool
+        #[arg(long = "spool-max-bytes", alias = "relay-max-bytes")]
         relay_max_bytes: Option<u64>,
         /// Encoded byte limit for the destination spool
-        #[arg(long)]
+        #[arg(long = "dest-spool-max-bytes", alias = "destination-max-bytes")]
         destination_max_bytes: Option<u64>,
         /// Minimum free filesystem space to reserve at each spool
-        #[arg(long)]
+        #[arg(long = "min-free-bytes", alias = "minimum-free-bytes")]
         minimum_free_bytes: Option<u64>,
     },
-    /// Fingerprint a saved physical backup or verify a previously recorded identity.
+    /// Apply row-based binlog transactions after a verified snapshot.
+    #[command(alias = "binlog-stream")]
+    Cdc {
+        #[arg(long)]
+        source: String,
+        #[arg(long)]
+        target: String,
+        #[arg(long)]
+        schema: String,
+        #[arg(long = "spool-dir", alias = "state-dir")]
+        state_dir: PathBuf,
+        /// Exact source GTIDs included in a physical restore. Omit for a local migration.
+        #[arg(long)]
+        baseline_gtid: Option<String>,
+        #[arg(long)]
+        until_gtid: Option<String>,
+        /// A unique, nonzero replication client ID.
+        #[arg(long)]
+        server_id: u32,
+    },
+    /// Verify a backup file (when --target is omitted) or compare aligned source/target InnoDB ranges.
+    Verify {
+        #[arg(long)]
+        source: String,
+        #[arg(long)]
+        schema: Option<String>,
+        #[arg(long)]
+        target: Option<String>,
+        #[arg(long, value_enum, default_value = "frozen")]
+        snapshot_mode: SourceMode,
+        #[arg(long, default_value_t = 4)]
+        workers: usize,
+        #[arg(long, default_value_t = 50_000)]
+        range_rows: usize,
+        #[arg(long, default_value_t = 1_000)]
+        batch_rows: usize,
+        #[arg(long)]
+        at_gtid: Option<String>,
+        /// CDC state used to verify the target's applied position
+        #[arg(long = "spool-dir", alias = "state-dir", requires = "at_gtid")]
+        state_dir: Option<PathBuf>,
+        #[arg(long, requires = "blake3")]
+        bytes: Option<u64>,
+        #[arg(long, requires = "bytes")]
+        blake3: Option<String>,
+    },
+    /// Legacy alias for backup file verification (`verify --source <FILE>`).
+    #[command(hide = true, name = "verify-backup")]
     VerifyBackup {
         #[arg(long)]
         source: PathBuf,
@@ -63,39 +115,32 @@ enum Command {
         snapshot: SnapshotArgs,
         #[arg(long)]
         target: String,
-        #[arg(long)]
+        #[arg(long = "spool-dir", alias = "state-dir")]
         state_dir: PathBuf,
     },
-    /// Compare aligned source and target rows using range Merkle roots.
-    Verify {
-        #[command(flatten)]
-        snapshot: SnapshotArgs,
+    /// Seed the embedded deterministic chaotic InnoDB ledger dataset (no external SQL scripts).
+    Seed {
         #[arg(long)]
         target: String,
+        #[arg(long, default_value = "stream_demo")]
+        schema: String,
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+        #[arg(long, default_value_t = 500)]
+        rows: usize,
         #[arg(long)]
-        at_gtid: Option<String>,
-        /// CDC state used to verify the target's applied position
-        #[arg(long, requires = "at_gtid")]
-        state_dir: Option<PathBuf>,
+        reset: bool,
     },
-    /// Apply row-based binlog transactions after a verified snapshot.
-    BinlogStream {
+    /// Simulate live INSERT/UPDATE/DELETE transactions to exercise MySQL GTID binlog CDC.
+    ChaosCdc {
         #[arg(long)]
         source: String,
-        #[arg(long)]
-        target: String,
-        #[arg(long)]
+        #[arg(long, default_value = "stream_demo")]
         schema: String,
-        #[arg(long)]
-        state_dir: PathBuf,
-        /// Exact source GTIDs included in a physical restore. Omit for a local migration.
-        #[arg(long)]
-        baseline_gtid: Option<String>,
-        #[arg(long)]
-        until_gtid: Option<String>,
-        /// A unique, nonzero replication client ID.
-        #[arg(long)]
-        server_id: u32,
+        #[arg(long, default_value_t = 7)]
+        seed: u64,
+        #[arg(long, default_value_t = 60)]
+        rounds: usize,
     },
 }
 
@@ -148,63 +193,80 @@ fn print_report(report: impl serde::Serialize) -> Result<()> {
     Ok(())
 }
 
+fn verify_backup_file(source: &PathBuf, bytes: Option<u64>, blake3: Option<String>) -> Result<()> {
+    let identity = if let (Some(bytes), Some(blake3)) = (bytes, blake3) {
+        let mut digest = [0; 32];
+        hex::decode_to_slice(blake3, &mut digest)
+            .context("BLAKE3 requires 64 hexadecimal digits")?;
+        let expected = BackupIdentity {
+            bytes,
+            blake3: digest,
+        };
+        verify_backup(source, expected)?;
+        expected
+    } else {
+        fingerprint_backup(source)?
+    };
+    print_report(
+        serde_json::json!({ "bytes": identity.bytes, "blake3": hex::encode(identity.blake3) }),
+    )
+}
+
 fn main() -> Result<()> {
     match Cli::parse().command {
-        Command::BackupTransfer {
+        Command::Transfer {
             source,
             state_dir,
             output,
             mode,
             destination_state_dir,
+            chunk_bytes,
             relay_max_bytes,
             destination_max_bytes,
             minimum_free_bytes,
         } => {
-            let mode = match mode {
-                Mode::Archive => {
-                    ensure!(
-                        destination_state_dir.is_none(),
-                        "--destination-state-dir is available in relay mode"
-                    );
-                    TransferMode::Archive
-                }
-                Mode::Relay => TransferMode::Relay {
-                    destination_state_dir: destination_state_dir
-                        .context("relay requires destination state")?,
-                },
-            };
             let defaults = RelayConfig::default();
             let config = RelayConfig {
+                chunk_bytes: chunk_bytes.unwrap_or(defaults.chunk_bytes),
                 relay_bytes: relay_max_bytes.unwrap_or(defaults.relay_bytes),
                 destination_bytes: destination_max_bytes.unwrap_or(defaults.destination_bytes),
                 minimum_free_bytes: minimum_free_bytes.unwrap_or(defaults.minimum_free_bytes),
-                ..defaults
             };
-            let identity = transfer_backup(&source, &state_dir, &output, mode, config)?;
-            println!("backup_bytes={}", identity.bytes);
+            match mode {
+                Mode::Archive => {
+                    ensure!(
+                        destination_state_dir.is_none(),
+                        "--dest-spool-dir is available in relay mode"
+                    );
+                    let identity =
+                        transfer_backup(&source, &state_dir, &output, TransferMode::Archive, config)?;
+                    println!("backup_bytes={}", identity.bytes);
+                }
+                Mode::Relay => {
+                    let destination =
+                        destination_state_dir.context("relay requires --dest-spool-dir")?;
+                    if output.as_os_str() == "-" {
+                        stream_backup_to_stdout(&source, &state_dir, &destination, config)?;
+                    } else {
+                        let identity = transfer_backup(
+                            &source,
+                            &state_dir,
+                            &output,
+                            TransferMode::Relay {
+                                destination_state_dir: destination,
+                            },
+                            config,
+                        )?;
+                        println!("backup_bytes={}", identity.bytes);
+                    }
+                }
+            }
         }
         Command::VerifyBackup {
             source,
             bytes,
             blake3,
-        } => {
-            let identity = if let (Some(bytes), Some(blake3)) = (bytes, blake3) {
-                let mut digest = [0; 32];
-                hex::decode_to_slice(blake3, &mut digest)
-                    .context("BLAKE3 requires 64 hexadecimal digits")?;
-                let expected = BackupIdentity {
-                    bytes,
-                    blake3: digest,
-                };
-                verify_backup(&source, expected)?;
-                expected
-            } else {
-                fingerprint_backup(&source)?
-            };
-            print_report(
-                serde_json::json!({ "bytes": identity.bytes, "blake3": hex::encode(identity.blake3) }),
-            )?;
-        }
+        } => verify_backup_file(&source, bytes, blake3)?,
         Command::Plan { snapshot } => print_report(plan_snapshot(&snapshot.into())?)?,
         Command::Migrate {
             snapshot,
@@ -218,21 +280,43 @@ fn main() -> Result<()> {
             })?)?;
         }
         Command::Verify {
-            snapshot,
+            source,
+            schema,
             target,
+            snapshot_mode,
+            workers,
+            range_rows,
+            batch_rows,
             at_gtid,
             state_dir,
+            bytes,
+            blake3,
         } => {
-            let snapshot = snapshot.into();
-            let report = match (at_gtid.as_deref(), state_dir.as_deref()) {
-                (Some(gtid), Some(state)) => verify_catchup(&snapshot, &target, gtid, state)?,
-                _ => verify_snapshot(&snapshot, &target, at_gtid.as_deref())?,
-            };
-            let verified = report.mismatches.is_empty();
-            print_report(report)?;
-            ensure!(verified, "source and target ranges differ");
+            if let Some(target) = target {
+                let schema = schema.context("--schema is required when verifying a target database")?;
+                let snapshot = SnapshotOptions {
+                    source,
+                    schema,
+                    mode: match snapshot_mode {
+                        SourceMode::Frozen => SnapshotMode::Frozen,
+                        SourceMode::Live => SnapshotMode::Live,
+                    },
+                    workers,
+                    range_rows,
+                    batch_rows,
+                };
+                let report = match (at_gtid.as_deref(), state_dir.as_deref()) {
+                    (Some(gtid), Some(state)) => verify_catchup(&snapshot, &target, gtid, state)?,
+                    _ => verify_snapshot(&snapshot, &target, at_gtid.as_deref())?,
+                };
+                let verified = report.mismatches.is_empty();
+                print_report(report)?;
+                ensure!(verified, "source and target ranges differ");
+            } else {
+                verify_backup_file(&PathBuf::from(source), bytes, blake3)?;
+            }
         }
-        Command::BinlogStream {
+        Command::Cdc {
             source,
             target,
             schema,
@@ -250,6 +334,25 @@ fn main() -> Result<()> {
                 until_gtid,
                 server_id,
             })?)?;
+        }
+        Command::Seed {
+            target,
+            schema,
+            seed,
+            rows,
+            reset,
+        } => {
+            let inserted = dataset::seed_orders(&target, &schema, seed, rows, reset)?;
+            println!("seeded_rows={inserted}");
+        }
+        Command::ChaosCdc {
+            source,
+            schema,
+            seed,
+            rounds,
+        } => {
+            let (ins, upd, del) = dataset::run_cdc_mutations(&source, &schema, seed, rounds)?;
+            println!("cdc_mutations inserts={ins} updates={upd} deletes={del}");
         }
     }
     Ok(())

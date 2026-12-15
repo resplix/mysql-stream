@@ -2,6 +2,7 @@
 
 mod binlog;
 mod database;
+pub mod dataset;
 mod journal;
 mod snapshot;
 
@@ -14,13 +15,13 @@ pub use snapshot::{
 
 use std::{
     fs::{self, File},
-    io,
+    io::{self, Read, Write},
     path::{Path, PathBuf},
 };
 
 use anyhow::{Context, Result, ensure};
 pub use resplix_backup_relay::{BackupIdentity, Config as RelayConfig};
-use resplix_backup_relay::{RestoreFile, relay_backup};
+use resplix_backup_relay::{BackupFile, RestoreFile, relay_backup, relay_with_reader};
 
 /// Recoverable workflow conditions and underlying database, WAL, or I/O errors.
 #[derive(Debug)]
@@ -140,13 +141,16 @@ pub fn transfer_backup(
             )?)
         }
         TransferMode::Archive => {
-            if let Some(existing) = matching_output(&source, &output)? {
-                return Ok(existing);
-            }
-
             let mut partial_name = name.to_os_string();
             partial_name.push(".mysql-stream.partial");
             let partial = parent.join(partial_name);
+            if let Some(existing) = matching_output(&source, &output)? {
+                if partial.exists() {
+                    fs::remove_file(&partial)?;
+                }
+                return Ok(existing);
+            }
+
             ensure!(
                 partial != source,
                 "source conflicts with the archive staging path"
@@ -164,13 +168,56 @@ pub fn transfer_backup(
             // Publish only the verified file and never overwrite a destination.
             fs::hard_link(&partial, &output).context("publish the verified MySQL backup")?;
             #[cfg(unix)]
-            {
-                File::open(&parent)?.sync_all()?;
-                fs::remove_file(&partial)?;
-            }
+            File::open(&parent)?.sync_all()?;
+            fs::remove_file(&partial)?;
             Ok(identity)
         }
     }
+}
+
+/// Stream a verified physical MySQL backup through bounded spools via `RestoreReader` (`io::Read`) to stdout.
+pub fn stream_backup_to_stdout(
+    source: &Path,
+    relay_dir: &Path,
+    destination_dir: &Path,
+    config: RelayConfig,
+) -> Result<BackupIdentity> {
+    let source = source
+        .canonicalize()
+        .context("resolve immutable MySQL backup")?;
+    ensure!(source.is_file(), "backup source must be a regular file");
+    Ok(relay_with_reader(
+        &BackupFile(&source),
+        relay_dir,
+        destination_dir,
+        config,
+        b"stdout-stream",
+        |reader| {
+            if reader.durable_offset() != 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "stdout relay cannot resume from a nonzero checkpoint; pass a file path to --output",
+                ));
+            }
+            reader.confirm_resume()?;
+            let mut stdout = io::stdout().lock();
+            let mut hasher = blake3::Hasher::new();
+            let mut total = 0u64;
+            while let Some(chunk) = reader.next_chunk()? {
+                let mut buf = vec![0u8; chunk.bytes];
+                reader.read_exact(&mut buf)?;
+                stdout.write_all(&buf)?;
+                stdout.flush()?;
+                hasher.update(&buf);
+                total += buf.len() as u64;
+                reader.acknowledge()?;
+            }
+            reader.verify(BackupIdentity {
+                bytes: total,
+                blake3: *hasher.finalize().as_bytes(),
+            })
+        },
+    )?)
 }
 
 fn matching_output(source: &Path, output: &Path) -> Result<Option<BackupIdentity>> {
