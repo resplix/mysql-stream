@@ -44,6 +44,12 @@ mysql-stream verify --source /restore/mysql.tar --bytes "$SIZE" --blake3 "$DIGES
 
 Archive mode publishes a verified artifact using a hard link in the output filesystem. Relay mode writes into a private restore file (or streams verified chunks to stdout from a fresh checkpoint via `--output -` using `RestoreReader`) while bounded WAL spools track progress. Keep the source and job paths unchanged on restart. Use `--spool-max-bytes`, `--dest-spool-max-bytes`, and `--min-free-bytes` to tune storage (legacy aliases `backup-transfer`, `verify-backup`, `binlog-stream`, `--state-dir`, `--destination-state-dir`, `--relay-max-bytes`, `--destination-max-bytes`, and `--minimum-free-bytes` remain supported). Use the restore file after verification succeeds. Physical backup creation and database activation follow the deployment’s own procedures.
 
+#### Spool directory roles
+
+`--spool-dir` (alias `--state-dir`) is the **relay WAL spool**. It journals chunks received from the immutable source archive while they await handoff. `--dest-spool-dir` (alias `--destination-state-dir`) is the **destination WAL spool**. It journals handed-off chunks while the restore worker writes and syncs them to the output file; the directory's `RESTORE` checkpoint tracks the durable output offset. Each spool has its own `chunks/` WAL and job binding state. A full destination spool backpressures the relay, and a full relay spool pauses source reads.
+
+`--output` is a separate restore artifact and needs enough space for the entire backup; the spool limits bound only their respective WAL buffers. Keep the source, both spool directories, output path, and chunk size stable across retries. The relay verifies the final byte count and BLAKE3 digest before restore. `make e2e` runs the bounded-relay transfer and independently starts MySQL from its output file; `make test-fault` covers the separate live row-migration path. The optional `--output -` reader mode streams to stdout only from a fresh checkpoint and cannot resume after a nonzero durable offset; it is not a direct MySQL import adapter.
+
 ## Snapshot migration and verification
 
 Supply a user schema with matching, precreated InnoDB tables and an empty target for new jobs. Keep target application writes paused. Target tables require durable commits and a loading schema without triggers or foreign keys.
