@@ -6,7 +6,7 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use mysql_stream_core::RelayConfig;
-use resplix_backup_relay::{BackupFile, BackupIdentity, RestoreFile, relay_backup};
+use resplix_backup_relay::{BackupIdentity, RestoreFile, relay_backup};
 
 /// Relay an immutable physical archive to a private file, verify it, then unpack
 /// it into a new data directory. The MySQL process must be stopped while its
@@ -33,7 +33,7 @@ pub fn restore_archive(
 
     let mut sink = RestoreFile::open(&archive_path)?;
     let identity = relay_backup(
-        &BackupFile(source),
+        source,
         relay_dir,
         destination_dir,
         config,
