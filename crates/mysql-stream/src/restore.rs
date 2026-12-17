@@ -19,10 +19,11 @@ pub fn restore_archive(
     config: RelayConfig,
 ) -> Result<BackupIdentity> {
     ensure!(source.is_file(), "source archive must be a regular file");
-    ensure!(
-        fs::symlink_metadata(target_dir).is_err(),
-        "restore target already exists"
-    );
+    match fs::symlink_metadata(target_dir) {
+        Ok(_) => anyhow::bail!("restore target already exists"),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
     let parent = target_dir.parent().unwrap_or(Path::new("."));
     ensure!(parent.is_dir(), "restore target parent must exist");
     let name = target_dir
@@ -48,6 +49,11 @@ pub fn restore_archive(
     tar::Archive::new(File::open(&archive_path)?)
         .unpack(staging.path())
         .context("unpack verified physical archive")?;
+    ensure!(
+        staging.path().join("ibdata1").is_file()
+            && staging.path().join("mysql").is_dir(),
+        "archive does not contain a MySQL data directory"
+    );
     sync_tree(staging.path())?;
     fs::rename(staging.path(), target_dir).context("publish restored data directory")?;
     File::open(parent)?.sync_all()?;
@@ -80,12 +86,13 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let source = root.path().join("mysql.tar");
         let mut builder = tar::Builder::new(File::create(&source).unwrap());
-        let payload = b"innodb data";
-        let mut header = tar::Header::new_gnu();
-        header.set_size(payload.len() as u64);
-        header.set_mode(0o600);
-        header.set_cksum();
-        builder.append_data(&mut header, "ibdata1", Cursor::new(payload)).unwrap();
+        for (name, payload) in [("ibdata1", b"innodb data".as_slice()), ("mysql/user.frm", b"system schema".as_slice())] {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(payload.len() as u64);
+            header.set_mode(0o600);
+            header.set_cksum();
+            builder.append_data(&mut header, name, Cursor::new(payload)).unwrap();
+        }
         builder.finish().unwrap();
 
         let target = root.path().join("restored-datadir");
