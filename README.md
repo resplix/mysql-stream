@@ -50,6 +50,26 @@ Archive mode publishes a verified artifact using a hard link in the output files
 
 `--output` is a separate restore artifact and needs enough space for the entire backup; the spool limits bound only their respective WAL buffers. Keep the source, both spool directories, output path, and chunk size stable across retries. The relay verifies the final byte count and BLAKE3 digest before restore. `make e2e` runs the bounded-relay transfer and independently starts MySQL from its output file; `make test-fault` covers the separate live row-migration path. The optional `--output -` reader mode streams to stdout only from a fresh checkpoint and cannot resume after a nonzero durable offset; it is not a direct MySQL import adapter.
 
+### Restore a physical archive
+
+`restore` relays and verifies the immutable TAR, extracts it into a new private
+MySQL data directory, and refuses to overwrite an existing target. The MySQL
+server must be stopped while preparing the directory. Use a compatible MySQL
+version and activate the restored data directory through your service
+configuration:
+
+```sh
+mysql-stream restore --source /snapshots/mysql.tar \
+  --target-dir /restore/mysql-data \
+  --spool-dir /restore/state/relay \
+  --dest-spool-dir /restore/state/destination
+
+mysqld --datadir=/restore/mysql-data
+```
+
+The extracted data directory needs capacity for the full backup in addition to
+the independently bounded relay spools.
+
 ## Snapshot migration and verification
 
 Supply a user schema with matching, precreated InnoDB tables and an empty target for new jobs. Keep target application writes paused. Target tables require durable commits and a loading schema without triggers or foreign keys.
