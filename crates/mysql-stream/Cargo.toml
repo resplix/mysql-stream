@@ -16,6 +16,9 @@ mysql-stream-core = { path = "../mysql-stream-core", version = "=0.1.0" }
 hex = "0.4"
 serde_json = "1"
 serde = "1"
+tar = "0.4"
+tempfile = "3"
+resplix-backup-relay = "=0.2.1"
 
 [dev-dependencies]
 fault-harness = "0.2"
