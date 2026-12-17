@@ -8,6 +8,8 @@ use mysql_stream_core::{
     stream_binlog, transfer_backup, verify_backup, verify_catchup, verify_snapshot,
 };
 
+mod restore;
+
 #[derive(Parser)]
 #[command(about = "MySQL physical backups, snapshot migration, and GTID catch-up")]
 struct Cli {
@@ -45,6 +47,25 @@ enum Command {
         #[arg(long = "dest-spool-max-bytes", alias = "destination-max-bytes")]
         destination_max_bytes: Option<u64>,
         /// Minimum free filesystem space to reserve at each spool
+        #[arg(long = "min-free-bytes", alias = "minimum-free-bytes")]
+        minimum_free_bytes: Option<u64>,
+    },
+    /// Restore a physical MySQL archive into a new private data directory.
+    Restore {
+        #[arg(long)]
+        source: PathBuf,
+        #[arg(long)]
+        target_dir: PathBuf,
+        #[arg(long = "spool-dir", alias = "state-dir")]
+        state_dir: PathBuf,
+        #[arg(long = "dest-spool-dir", alias = "destination-state-dir")]
+        destination_state_dir: PathBuf,
+        #[arg(long)]
+        chunk_bytes: Option<u32>,
+        #[arg(long = "spool-max-bytes", alias = "relay-max-bytes")]
+        relay_max_bytes: Option<u64>,
+        #[arg(long = "dest-spool-max-bytes", alias = "destination-max-bytes")]
+        destination_max_bytes: Option<u64>,
         #[arg(long = "min-free-bytes", alias = "minimum-free-bytes")]
         minimum_free_bytes: Option<u64>,
     },
@@ -270,6 +291,36 @@ fn main() -> Result<()> {
                     }
                 }
             }
+        }
+        Command::Restore {
+            source,
+            target_dir,
+            state_dir,
+            destination_state_dir,
+            chunk_bytes,
+            relay_max_bytes,
+            destination_max_bytes,
+            minimum_free_bytes,
+        } => {
+            let defaults = RelayConfig::default();
+            let config = RelayConfig {
+                chunk_bytes: chunk_bytes.unwrap_or(defaults.chunk_bytes),
+                relay_bytes: relay_max_bytes.unwrap_or(defaults.relay_bytes),
+                destination_bytes: destination_max_bytes.unwrap_or(defaults.destination_bytes),
+                minimum_free_bytes: minimum_free_bytes.unwrap_or(defaults.minimum_free_bytes),
+            };
+            let identity = restore::restore_archive(
+                &source,
+                &target_dir,
+                &state_dir,
+                &destination_state_dir,
+                config,
+            )?;
+            println!(
+                "restore_bytes={} target={}",
+                identity.bytes,
+                target_dir.display()
+            );
         }
         Command::VerifyBackup {
             source,
