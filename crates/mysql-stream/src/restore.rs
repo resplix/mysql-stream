@@ -68,3 +68,43 @@ fn sync_tree(path: &Path) -> io::Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+
+    use super::*;
+
+    #[test]
+    fn relay_restores_archive_and_publishes_only_verified_tree() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("mysql.tar");
+        let mut builder = tar::Builder::new(File::create(&source).unwrap());
+        let payload = b"innodb data";
+        let mut header = tar::Header::new_gnu();
+        header.set_size(payload.len() as u64);
+        header.set_mode(0o600);
+        header.set_cksum();
+        builder.append_data(&mut header, "ibdata1", Cursor::new(payload)).unwrap();
+        builder.finish().unwrap();
+
+        let target = root.path().join("restored-datadir");
+        let config = RelayConfig {
+            chunk_bytes: 1024,
+            relay_bytes: 8192,
+            destination_bytes: 8192,
+            minimum_free_bytes: 0,
+        };
+        let result = restore_archive(
+            &source,
+            &target,
+            &root.path().join("relay"),
+            &root.path().join("destination"),
+            config,
+        )
+        .unwrap();
+
+        assert!(result.bytes > payload.len() as u64);
+        assert_eq!(fs::read(target.join("ibdata1")).unwrap(), payload);
+    }
+}
